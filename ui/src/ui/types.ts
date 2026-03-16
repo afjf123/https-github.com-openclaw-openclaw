@@ -389,6 +389,12 @@ export type GatewaySessionRow = {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  status?: SessionRunStatus;
+  startedAt?: number;
+  endedAt?: number;
+  runtimeMs?: number;
+  childSessions?: string[];
+  totalTokensFresh?: boolean;
   model?: string;
   modelProvider?: string;
   contextTokens?: number;
