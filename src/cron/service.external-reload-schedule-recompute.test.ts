@@ -1,7 +1,11 @@
 import fs from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import { setupCronServiceSuite, writeCronStoreSnapshot } from "./service.test-harness.js";
-import { recomputeNextRuns } from "./service/jobs.js";
+import {
+  hasSkipNextReloadRepairRecompute,
+  recomputeNextRuns,
+  recomputeNextRunsForMaintenance,
+} from "./service/jobs.js";
 import { run } from "./service/ops.js";
 import { createCronServiceState } from "./service/state.js";
 import { ensureLoaded } from "./service/store.js";
@@ -377,6 +381,66 @@ describe("forceReload repairs externally changed schedules", () => {
 
     expect(await run(state, jobId, "force")).toEqual({ ok: true, ran: true });
     expect(state.store?.jobs[0]?.state.scheduleErrorCount).toBeUndefined();
+  });
+
+  it("preserves unrelated reload-skip markers through manual-run cleanup", async () => {
+    const store = await makeStorePath();
+    let nowMs = Date.parse("2026-03-19T01:44:00.000Z");
+    const manualJobId = "manual-run-preserves-other-skip-marker";
+    const invalidJobId = "manual-run-other-invalid-reload";
+
+    const createManualJob = (): CronJob => ({
+      ...createCronJob({
+        id: manualJobId,
+        expr: "30 23 * * *",
+        nextRunAtMs: Date.parse("2026-03-19T23:30:00.000Z"),
+      }),
+      sessionTarget: "isolated",
+      payload: { kind: "agentTurn", message: "tick" },
+    });
+
+    const createInvalidJob = (expr: string): CronJob =>
+      createCronJob({
+        id: invalidJobId,
+        expr,
+        nextRunAtMs: Date.parse("2026-03-20T00:30:00.000Z"),
+      });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [createManualJob(), createInvalidJob("30 8 * * *")],
+    });
+
+    const runIsolatedAgentJob = vi.fn(async () => {
+      await writeCronStoreSnapshot({
+        storePath: store.storePath,
+        jobs: [createManualJob(), createInvalidJob("not a valid cron")],
+      });
+      nowMs += 500;
+      return { status: "ok" as const, summary: "done" };
+    });
+
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => nowMs,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob,
+    });
+
+    expect(await run(state, manualJobId, "force")).toEqual({ ok: true, ran: true });
+
+    const invalidJob = state.store?.jobs.find((job) => job.id === invalidJobId);
+    expect(invalidJob?.state.scheduleErrorCount).toBe(1);
+    expect(hasSkipNextReloadRepairRecompute(state, invalidJobId)).toBe(true);
+
+    recomputeNextRunsForMaintenance(state);
+
+    expect(state.store?.jobs.find((job) => job.id === invalidJobId)?.state.scheduleErrorCount).toBe(
+      1,
+    );
   });
 
   it("preserves runningAtMs when an external reload comes from a stale file snapshot", async () => {

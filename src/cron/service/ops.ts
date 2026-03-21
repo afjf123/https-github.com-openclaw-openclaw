@@ -570,7 +570,10 @@ async function finishPreparedManualRun(
       baseline: postRunBaseline,
       removed: postRunRemoved,
     });
-    recomputeNextRunsForMaintenance(state, { recomputeExpired: true });
+    recomputeNextRunsForMaintenance(state, {
+      recomputeExpired: true,
+      consumeReloadRepairSkip: false,
+    });
     await persist(state);
     armTimer(state);
   });
