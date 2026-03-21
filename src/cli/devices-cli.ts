@@ -5,8 +5,6 @@ import { loadCurrentDeviceAuthStore } from "../infra/device-auth-store.js";
 import {
   approveDevicePairing,
   listDevicePairing,
-  rejectDevicePairing,
-  removePairedDevice,
   summarizeDeviceTokens,
   type PairedDevice as InfraPairedDevice,
 } from "../infra/device-pairing.js";
@@ -116,9 +114,9 @@ function isNormalClosurePairingFallbackError(message: string): boolean {
   );
 }
 
-function hasStoredLocalDeviceAuthToken(): boolean {
+function hasStoredLocalOperatorDeviceAuthToken(): boolean {
   const store = loadCurrentDeviceAuthStore();
-  return Object.keys(store?.tokens ?? {}).length > 0;
+  return typeof store?.tokens?.operator?.token === "string";
 }
 
 function shouldUseLocalPairingFallback(
@@ -136,7 +134,7 @@ function shouldUseLocalPairingFallback(
     mode === "mutate" &&
     isNormalClosureError &&
     !isExplicitPairingError &&
-    hasStoredLocalDeviceAuthToken()
+    hasStoredLocalOperatorDeviceAuthToken()
   ) {
     return false;
   }
@@ -216,40 +214,6 @@ async function approvePairingWithFallback(
       requestId,
       device: redactLocalPairedDevice(approved.device),
     };
-  }
-}
-
-async function removePairedDeviceWithFallback(
-  opts: DevicesRpcOpts,
-  deviceId: string,
-): Promise<Record<string, unknown> | null> {
-  try {
-    return await callGatewayCli("device.pair.remove", opts, { deviceId });
-  } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error, "mutate")) {
-      throw error;
-    }
-    if (opts.json !== true) {
-      defaultRuntime.log(theme.warn(FALLBACK_NOTICE));
-    }
-    return await removePairedDevice(deviceId);
-  }
-}
-
-async function rejectPairingWithFallback(
-  opts: DevicesRpcOpts,
-  requestId: string,
-): Promise<Record<string, unknown> | null> {
-  try {
-    return await callGatewayCli("device.pair.reject", opts, { requestId });
-  } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error, "mutate")) {
-      throw error;
-    }
-    if (opts.json !== true) {
-      defaultRuntime.log(theme.warn(FALLBACK_NOTICE));
-    }
-    return await rejectDevicePairing(requestId);
   }
 }
 
@@ -425,7 +389,7 @@ export function registerDevicesCli(program: Command) {
           defaultRuntime.exit(1);
           return;
         }
-        const { list, isLocal } = await loadPairingWithFallback(opts, "mutate");
+        const list = parseDevicePairingList(await callGatewayCli("device.pair.list", opts, {}));
         const removedDeviceIds: string[] = [];
         const rejectedRequestIds: string[] = [];
         const paired = Array.isArray(list.paired) ? list.paired : [];
@@ -434,9 +398,7 @@ export function registerDevicesCli(program: Command) {
           if (!deviceId) {
             continue;
           }
-          const removed = isLocal
-            ? await removePairedDevice(deviceId)
-            : await removePairedDeviceWithFallback(opts, deviceId);
+          const removed = await callGatewayCli("device.pair.remove", opts, { deviceId });
           if (removed) {
             removedDeviceIds.push(deviceId);
           }
@@ -448,9 +410,7 @@ export function registerDevicesCli(program: Command) {
             if (!requestId) {
               continue;
             }
-            const rejected = isLocal
-              ? await rejectDevicePairing(requestId)
-              : await rejectPairingWithFallback(opts, requestId);
+            const rejected = await callGatewayCli("device.pair.reject", opts, { requestId });
             if (rejected) {
               rejectedRequestIds.push(requestId);
             }
