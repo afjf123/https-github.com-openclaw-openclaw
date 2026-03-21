@@ -170,4 +170,32 @@ describe("extra-params: OpenAI-compatible tool payloads", () => {
 
     expect(payload.tools?.[0]?.function?.strict).toBe(true);
   });
+
+  it("keeps function.strict for native openai-responses with no explicit baseUrl", () => {
+    const payload = runExtraParamsCase({
+      applyProvider: "openai",
+      applyModelId: "gpt-4o",
+      model: makeModel({
+        api: "openai-responses",
+        provider: "openai",
+        id: "gpt-4o",
+      }) as Model<"openai-responses">,
+      payload: {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "web_search",
+              parameters: { type: "object", properties: {} },
+              strict: true,
+            },
+          },
+        ],
+      },
+    }).payload as {
+      tools?: Array<{ function?: Record<string, unknown> }>;
+    };
+
+    expect(payload.tools?.[0]?.function?.strict).toBe(true);
+  });
 });

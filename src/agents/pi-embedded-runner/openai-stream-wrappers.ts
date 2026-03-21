@@ -198,6 +198,11 @@ function shouldStripOpenAIStrictFlag(model: {
   if (model.api !== "openai-completions" && model.api !== "openai-responses") {
     return false;
   }
+  // Missing baseUrl means pi-ai will use the default OpenAI endpoint, so keep
+  // strict mode for that direct path.
+  if (typeof model.baseUrl !== "string" || !model.baseUrl.trim()) {
+    return false;
+  }
   return !isDirectOpenAIBaseUrl(model.baseUrl);
 }
 
