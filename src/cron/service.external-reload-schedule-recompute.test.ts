@@ -10,6 +10,7 @@ import {
 import { run } from "./service/ops.js";
 import { createCronServiceState } from "./service/state.js";
 import { ensureLoaded } from "./service/store.js";
+import { onTimer } from "./service/timer.js";
 import type { CronJob } from "./types.js";
 
 const { logger: noopLogger, makeStorePath } = setupCronServiceSuite({
@@ -591,6 +592,66 @@ describe("forceReload repairs externally changed schedules", () => {
     });
 
     expect(await run(state, manualJobId, "force")).toEqual({ ok: true, ran: true });
+
+    const invalidJob = state.store?.jobs.find((job) => job.id === invalidJobId);
+    expect(invalidJob?.state.scheduleErrorCount).toBe(1);
+    expect(hasSkipNextReloadRepairRecompute(state, invalidJobId)).toBe(true);
+
+    recomputeNextRunsForMaintenance(state);
+
+    expect(state.store?.jobs.find((job) => job.id === invalidJobId)?.state.scheduleErrorCount).toBe(
+      1,
+    );
+  });
+
+  it("preserves unrelated reload-skip markers through timer post-run cleanup", async () => {
+    const store = await makeStorePath();
+    let nowMs = Date.parse("2026-03-19T01:44:00.000Z");
+    const runningJobId = "timer-run-preserves-other-skip-marker";
+    const invalidJobId = "timer-run-other-invalid-reload";
+
+    const createRunningJob = (): CronJob => ({
+      ...createCronJob({
+        id: runningJobId,
+        expr: "30 23 * * *",
+        nextRunAtMs: nowMs,
+      }),
+      sessionTarget: "isolated",
+      payload: { kind: "agentTurn", message: "tick" },
+    });
+
+    const createInvalidJob = (expr: string): CronJob =>
+      createCronJob({
+        id: invalidJobId,
+        expr,
+        nextRunAtMs: Date.parse("2026-03-20T00:30:00.000Z"),
+      });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [createRunningJob(), createInvalidJob("30 8 * * *")],
+    });
+
+    const runIsolatedAgentJob = vi.fn(async () => {
+      await writeCronStoreSnapshot({
+        storePath: store.storePath,
+        jobs: [createRunningJob(), createInvalidJob("not a valid cron")],
+      });
+      nowMs += 500;
+      return { status: "ok" as const, summary: "done" };
+    });
+
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => nowMs,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob,
+    });
+
+    await onTimer(state);
 
     const invalidJob = state.store?.jobs.find((job) => job.id === invalidJobId);
     expect(invalidJob?.state.scheduleErrorCount).toBe(1);
