@@ -308,6 +308,54 @@ describe("forceReload repairs externally changed schedules", () => {
     expect(reloaded?.state.lastError).toMatch(/^schedule error:/);
   });
 
+  it("records a cron-specific error when an external reload clears cron expr", async () => {
+    const store = await makeStorePath();
+    const nowMs = Date.parse("2026-03-19T01:44:00.000Z");
+    const jobId = "external-blank-cron-expr";
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [
+        createCronJob({
+          id: jobId,
+          expr: "30 8 * * *",
+          nextRunAtMs: Date.parse("2026-03-20T00:30:00.000Z"),
+        }),
+      ],
+    });
+
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => nowMs,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    });
+
+    await ensureLoaded(state, { skipRecompute: true });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [
+        createCronJob({
+          id: jobId,
+          expr: "   ",
+          nextRunAtMs: Date.parse("2026-03-20T00:30:00.000Z"),
+        }),
+      ],
+    });
+
+    await ensureLoaded(state, { forceReload: true, skipRecompute: true });
+
+    const reloaded = state.store?.jobs[0];
+    expect(reloaded?.state.scheduleErrorCount).toBe(1);
+    expect(reloaded?.state.lastError).toBe(
+      "schedule error: Error: invalid cron schedule: expr is required",
+    );
+  });
+
   it("preserves schedule error count when an external reload only disables an invalid job", async () => {
     const store = await makeStorePath();
     const nowMs = Date.parse("2026-03-19T09:00:00.000Z");

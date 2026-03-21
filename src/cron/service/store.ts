@@ -94,7 +94,9 @@ function repairNextRunsAfterExternalReload(params: {
         const err =
           job.schedule.kind === "every"
             ? new Error("invalid every schedule: everyMs must be a finite number")
-            : new Error("invalid at schedule: at must be a valid absolute timestamp");
+            : job.schedule.kind === "at"
+              ? new Error("invalid at schedule: at must be a valid absolute timestamp")
+              : new Error("invalid cron schedule: expr is required");
         if (recordScheduleComputeError({ state, job, err })) {
           changed = true;
         }
