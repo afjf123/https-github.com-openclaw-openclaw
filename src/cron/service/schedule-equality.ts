@@ -8,7 +8,13 @@ function normalizeCronExpr(expr: unknown): string | undefined {
 
 function normalizeCronTimezone(tz: unknown): string | undefined {
   const trimmed = typeof tz === "string" ? tz.trim() : "";
-  return trimmed || undefined;
+  if (trimmed) {
+    return trimmed;
+  }
+  const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return typeof localTimezone === "string" && localTimezone.trim()
+    ? localTimezone.trim()
+    : undefined;
 }
 
 export function schedulesEqual(a: CronJob["schedule"], b: CronJob["schedule"]): boolean {

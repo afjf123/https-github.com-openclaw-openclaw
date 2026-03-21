@@ -101,7 +101,7 @@ function repairNextRunsAfterExternalReload(params: {
         skipRecomputeJobIds.add(job.id);
         continue;
       }
-      if (job.state.scheduleErrorCount !== undefined) {
+      if (job.enabled && job.state.scheduleErrorCount !== undefined) {
         job.state.scheduleErrorCount = undefined;
         changed = true;
       }
