@@ -4,6 +4,8 @@ import { isLoopbackHost } from "../gateway/net.js";
 import {
   approveDevicePairing,
   listDevicePairing,
+  rejectDevicePairing,
+  removePairedDevice,
   summarizeDeviceTokens,
   type PairedDevice as InfraPairedDevice,
 } from "../infra/device-pairing.js";
@@ -99,9 +101,19 @@ function normalizeErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function isLocalPairingFallbackError(message: string): boolean {
+  return (
+    message.includes("pairing required") ||
+    message.includes("not-paired") ||
+    (message.includes("gateway closed") &&
+      message.includes("normal closure") &&
+      message.includes("no close reason"))
+  );
+}
+
 function shouldUseLocalPairingFallback(opts: DevicesRpcOpts, error: unknown): boolean {
   const message = normalizeErrorMessage(error).toLowerCase();
-  if (!message.includes("pairing required")) {
+  if (!isLocalPairingFallbackError(message)) {
     return false;
   }
   if (typeof opts.url === "string" && opts.url.trim().length > 0) {
@@ -129,8 +141,17 @@ function redactLocalPairedDevice(device: InfraPairedDevice): PairedDevice {
 }
 
 async function listPairingWithFallback(opts: DevicesRpcOpts): Promise<DevicePairingList> {
+  return (await loadPairingWithFallback(opts)).list;
+}
+
+async function loadPairingWithFallback(
+  opts: DevicesRpcOpts,
+): Promise<{ list: DevicePairingList; isLocal: boolean }> {
   try {
-    return parseDevicePairingList(await callGatewayCli("device.pair.list", opts, {}));
+    return {
+      list: parseDevicePairingList(await callGatewayCli("device.pair.list", opts, {})),
+      isLocal: false,
+    };
   } catch (error) {
     if (!shouldUseLocalPairingFallback(opts, error)) {
       throw error;
@@ -140,8 +161,11 @@ async function listPairingWithFallback(opts: DevicesRpcOpts): Promise<DevicePair
     }
     const local = await listDevicePairing();
     return {
-      pending: local.pending as PendingDevice[],
-      paired: local.paired.map((device) => redactLocalPairedDevice(device)),
+      list: {
+        pending: local.pending as PendingDevice[],
+        paired: local.paired.map((device) => redactLocalPairedDevice(device)),
+      },
+      isLocal: true,
     };
   }
 }
@@ -167,6 +191,40 @@ async function approvePairingWithFallback(
       requestId,
       device: redactLocalPairedDevice(approved.device),
     };
+  }
+}
+
+async function removePairedDeviceWithFallback(
+  opts: DevicesRpcOpts,
+  deviceId: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    return await callGatewayCli("device.pair.remove", opts, { deviceId });
+  } catch (error) {
+    if (!shouldUseLocalPairingFallback(opts, error)) {
+      throw error;
+    }
+    if (opts.json !== true) {
+      defaultRuntime.log(theme.warn(FALLBACK_NOTICE));
+    }
+    return await removePairedDevice(deviceId);
+  }
+}
+
+async function rejectPairingWithFallback(
+  opts: DevicesRpcOpts,
+  requestId: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    return await callGatewayCli("device.pair.reject", opts, { requestId });
+  } catch (error) {
+    if (!shouldUseLocalPairingFallback(opts, error)) {
+      throw error;
+    }
+    if (opts.json !== true) {
+      defaultRuntime.log(theme.warn(FALLBACK_NOTICE));
+    }
+    return await rejectDevicePairing(requestId);
   }
 }
 
@@ -342,7 +400,7 @@ export function registerDevicesCli(program: Command) {
           defaultRuntime.exit(1);
           return;
         }
-        const list = parseDevicePairingList(await callGatewayCli("device.pair.list", opts, {}));
+        const { list, isLocal } = await loadPairingWithFallback(opts);
         const removedDeviceIds: string[] = [];
         const rejectedRequestIds: string[] = [];
         const paired = Array.isArray(list.paired) ? list.paired : [];
@@ -351,8 +409,12 @@ export function registerDevicesCli(program: Command) {
           if (!deviceId) {
             continue;
           }
-          await callGatewayCli("device.pair.remove", opts, { deviceId });
-          removedDeviceIds.push(deviceId);
+          const removed = isLocal
+            ? await removePairedDevice(deviceId)
+            : await removePairedDeviceWithFallback(opts, deviceId);
+          if (removed) {
+            removedDeviceIds.push(deviceId);
+          }
         }
         if (opts.pending) {
           const pending = Array.isArray(list.pending) ? list.pending : [];
@@ -361,8 +423,12 @@ export function registerDevicesCli(program: Command) {
             if (!requestId) {
               continue;
             }
-            await callGatewayCli("device.pair.reject", opts, { requestId });
-            rejectedRequestIds.push(requestId);
+            const rejected = isLocal
+              ? await rejectDevicePairing(requestId)
+              : await rejectPairingWithFallback(opts, requestId);
+            if (rejected) {
+              rejectedRequestIds.push(requestId);
+            }
           }
         }
         if (opts.json) {

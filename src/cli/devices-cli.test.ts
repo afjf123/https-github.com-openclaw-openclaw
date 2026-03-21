@@ -9,6 +9,8 @@ const buildGatewayConnectionDetails = vi.fn(() => ({
 }));
 const listDevicePairing = vi.fn();
 const approveDevicePairing = vi.fn();
+const rejectDevicePairing = vi.fn();
+const removePairedDevice = vi.fn();
 const summarizeDeviceTokens = vi.fn();
 const withProgress = vi.fn(async (_opts: unknown, fn: () => Promise<unknown>) => await fn());
 const runtime = {
@@ -29,6 +31,8 @@ vi.mock("./progress.js", () => ({
 vi.mock("../infra/device-pairing.js", () => ({
   listDevicePairing,
   approveDevicePairing,
+  rejectDevicePairing,
+  removePairedDevice,
   summarizeDeviceTokens,
 }));
 
@@ -251,6 +255,25 @@ describe("devices cli local fallback", () => {
     expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(fallbackNotice));
   });
 
+  it("falls back to local pairing list when loopback gateway closes without a reason", async () => {
+    callGateway.mockRejectedValueOnce(
+      new Error("gateway closed (1000 normal closure): no close reason"),
+    );
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [{ requestId: "req-1", deviceId: "device-1", publicKey: "pk", ts: 1 }],
+      paired: [],
+    });
+    summarizeDeviceTokens.mockReturnValue(undefined);
+
+    await runDevicesCommand(["list"]);
+
+    expect(callGateway).toHaveBeenCalledWith(
+      expect.objectContaining({ method: "device.pair.list" }),
+    );
+    expect(listDevicePairing).toHaveBeenCalledTimes(1);
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(fallbackNotice));
+  });
+
   it("falls back to local approve when gateway returns pairing required on loopback", async () => {
     callGateway
       .mockRejectedValueOnce(new Error("gateway closed (1008): pairing required"))
@@ -275,6 +298,54 @@ describe("devices cli local fallback", () => {
     expect(approveDevicePairing).toHaveBeenCalledWith("req-latest");
     expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(fallbackNotice));
     expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Approved"));
+  });
+
+  it("falls back to local approve when loopback gateway closes without a reason", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [{ requestId: "req-latest", deviceId: "device-1", publicKey: "pk", ts: 2 }],
+      paired: [],
+    });
+    approveDevicePairing.mockResolvedValueOnce({
+      requestId: "req-latest",
+      device: {
+        deviceId: "device-1",
+        publicKey: "pk",
+        approvedAtMs: 1,
+        createdAtMs: 1,
+      },
+    });
+    summarizeDeviceTokens.mockReturnValue(undefined);
+
+    await runDevicesApprove(["--latest"]);
+
+    expect(approveDevicePairing).toHaveBeenCalledWith("req-latest");
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(fallbackNotice));
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Approved"));
+  });
+
+  it("falls back to local clear when loopback gateway closes without a reason", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      paired: [{ deviceId: "device-1" }],
+      pending: [{ requestId: "req-1", deviceId: "device-1", publicKey: "pk", ts: 1 }],
+    });
+    removePairedDevice.mockResolvedValueOnce({ deviceId: "device-1" });
+    rejectDevicePairing.mockResolvedValueOnce({ requestId: "req-1", deviceId: "device-1" });
+
+    await runDevicesCommand(["clear", "--yes", "--pending"]);
+
+    expect(listDevicePairing).toHaveBeenCalledTimes(1);
+    expect(removePairedDevice).toHaveBeenCalledWith("device-1");
+    expect(rejectDevicePairing).toHaveBeenCalledWith("req-1");
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(fallbackNotice));
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Cleared"));
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Rejected"));
   });
 
   it("does not use local fallback when an explicit --url is provided", async () => {
@@ -312,20 +383,25 @@ describe("devices cli list", () => {
 });
 
 afterEach(() => {
-  callGateway.mockClear();
-  buildGatewayConnectionDetails.mockClear();
+  callGateway.mockReset();
+  buildGatewayConnectionDetails.mockReset();
   buildGatewayConnectionDetails.mockReturnValue({
     url: "ws://127.0.0.1:18789",
     urlSource: "local loopback",
     message: "",
   });
-  listDevicePairing.mockClear();
+  listDevicePairing.mockReset();
   listDevicePairing.mockResolvedValue({ pending: [], paired: [] });
-  approveDevicePairing.mockClear();
+  approveDevicePairing.mockReset();
   approveDevicePairing.mockResolvedValue(undefined);
-  summarizeDeviceTokens.mockClear();
+  rejectDevicePairing.mockReset();
+  rejectDevicePairing.mockResolvedValue(undefined);
+  removePairedDevice.mockReset();
+  removePairedDevice.mockResolvedValue(undefined);
+  summarizeDeviceTokens.mockReset();
   summarizeDeviceTokens.mockReturnValue(undefined);
-  withProgress.mockClear();
+  withProgress.mockReset();
+  withProgress.mockImplementation(async (_opts: unknown, fn: () => Promise<unknown>) => await fn());
   runtime.log.mockClear();
   runtime.error.mockClear();
   runtime.exit.mockClear();
