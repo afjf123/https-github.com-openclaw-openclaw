@@ -25,6 +25,7 @@ import {
 } from "./moonshot-stream-wrappers.js";
 import {
   createOpenAIFastModeWrapper,
+  createOpenAIToolPayloadCompatibilityWrapper,
   createOpenAIResponsesContextManagementWrapper,
   createOpenAIServiceTierWrapper,
   resolveOpenAIFastMode,
@@ -294,6 +295,7 @@ export function applyExtraParamsToAgent(
     agent.streamFn,
     effectiveExtraParams,
   );
+  agent.streamFn = createOpenAIToolPayloadCompatibilityWrapper(agent.streamFn);
 
   const rawParallelToolCalls = resolveAliasedParamValue(
     [resolvedExtraParams, override],

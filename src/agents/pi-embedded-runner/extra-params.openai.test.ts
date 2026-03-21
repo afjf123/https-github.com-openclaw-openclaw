@@ -3,6 +3,20 @@ import { afterEach, describe, expect, it } from "vitest";
 import { captureEnv } from "../../test-utils/env.js";
 import { runExtraParamsCase } from "./extra-params.test-support.js";
 
+function makeModel(
+  overrides: Partial<Model<"openai-completions"> | Model<"openai-responses">>,
+): Model<"openai-completions"> | Model<"openai-responses"> {
+  return {
+    name: "test-model",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 8_192,
+    ...overrides,
+  } as Model<"openai-completions"> | Model<"openai-responses">;
+}
+
 function applyAndCapture(params: {
   provider: string;
   modelId: string;
@@ -13,12 +27,12 @@ function applyAndCapture(params: {
     applyModelId: params.modelId,
     applyProvider: params.provider,
     callerHeaders: params.callerHeaders,
-    model: {
+    model: makeModel({
       api: "openai-responses",
       provider: params.provider,
       id: params.modelId,
       baseUrl: params.baseUrl,
-    } as Model<"openai-responses">,
+    }) as Model<"openai-responses">,
     payload: {},
   });
 }
@@ -91,5 +105,69 @@ describe("extra-params: OpenAI attribution", () => {
       originator: "openclaw",
       "User-Agent": "openclaw/2026.3.14",
     });
+  });
+});
+
+describe("extra-params: OpenAI-compatible tool payloads", () => {
+  it("strips function.strict for non-native openai-completions endpoints", () => {
+    const payload = runExtraParamsCase({
+      applyProvider: "lmstudio",
+      applyModelId: "nemotron-nano-3",
+      model: makeModel({
+        api: "openai-completions",
+        provider: "lmstudio",
+        id: "nemotron-nano-3",
+        baseUrl: "http://lmstudio.local:1234/v1",
+        compat: { supportsStrictMode: false },
+      }) as Model<"openai-completions">,
+      payload: {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "web_search",
+              description: "search the web",
+              parameters: { type: "object", properties: {} },
+              strict: true,
+            },
+          },
+        ],
+      },
+    }).payload as {
+      tools?: Array<{ function?: Record<string, unknown> }>;
+    };
+
+    expect(payload.tools?.[0]?.function).not.toHaveProperty("strict");
+  });
+
+  it("keeps function.strict when compat explicitly enables it on non-native endpoints", () => {
+    const payload = runExtraParamsCase({
+      applyProvider: "custom-openai",
+      applyModelId: "tool-friendly-model",
+      model: makeModel({
+        api: "openai-responses",
+        provider: "custom-openai",
+        id: "tool-friendly-model",
+        baseUrl: "https://proxy.example.com/v1",
+        compat: { supportsStrictMode: true },
+      }) as Model<"openai-responses">,
+      payload: {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "web_search",
+              description: "search the web",
+              parameters: { type: "object", properties: {} },
+              strict: true,
+            },
+          },
+        ],
+      },
+    }).payload as {
+      tools?: Array<{ function?: Record<string, unknown> }>;
+    };
+
+    expect(payload.tools?.[0]?.function?.strict).toBe(true);
   });
 });
