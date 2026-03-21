@@ -129,6 +129,66 @@ describe("forceReload repairs externally changed schedules", () => {
     expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(Date.parse("2026-03-19T12:02:00.000Z"));
   });
 
+  it("does not repair when a cron rewrite only changes equivalent defaults", async () => {
+    const store = await makeStorePath();
+    const nowMs = Date.parse("2026-03-19T09:00:00.000Z");
+    const jobId = "external-equivalent-cron-rewrite";
+    const dueNextRunAtMs = Date.parse("2026-03-19T08:30:00.000Z");
+
+    const baseJob = (params: { updatedAtMs: number; tz?: string; staggerMs?: number }) =>
+      ({
+        id: jobId,
+        name: jobId,
+        enabled: true,
+        createdAtMs: Date.parse("2026-03-18T00:30:00.000Z"),
+        updatedAtMs: params.updatedAtMs,
+        schedule: {
+          kind: "cron" as const,
+          expr: "30 8 * * *",
+          ...(params.tz !== undefined ? { tz: params.tz } : {}),
+          ...(params.staggerMs !== undefined ? { staggerMs: params.staggerMs } : {}),
+        },
+        sessionTarget: "main" as const,
+        wakeMode: "next-heartbeat" as const,
+        payload: { kind: "systemEvent" as const, text: "tick" },
+        state: {
+          nextRunAtMs: dueNextRunAtMs,
+        },
+      }) satisfies CronJob;
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [baseJob({ updatedAtMs: Date.parse("2026-03-19T08:00:00.000Z") })],
+    });
+
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => nowMs,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    });
+
+    await ensureLoaded(state, { skipRecompute: true });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [
+        baseJob({
+          updatedAtMs: Date.parse("2026-03-19T08:45:00.000Z"),
+          tz: "   ",
+          staggerMs: 0,
+        }),
+      ],
+    });
+
+    await ensureLoaded(state, { forceReload: true, skipRecompute: true });
+
+    expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(dueNextRunAtMs);
+  });
+
   it("records schedule errors instead of aborting reload when an external edit is invalid", async () => {
     const store = await makeStorePath();
     const nowMs = Date.parse("2026-03-19T01:44:00.000Z");
