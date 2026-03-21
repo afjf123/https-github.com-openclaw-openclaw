@@ -810,6 +810,61 @@ describe("Cron issue regressions", () => {
     expect(runIsolatedAgentJob).toHaveBeenCalledTimes(2);
   });
 
+  it("does not schedule one-shot retry when external reload breaks the at schedule mid-run", async () => {
+    const store = makeStorePath();
+    const scheduledAt = Date.parse("2026-02-06T10:00:00.000Z");
+    const jobId = "oneshot-external-invalid-at-no-retry";
+
+    const cronJob = createIsolatedRegressionJob({
+      id: jobId,
+      name: "reminder",
+      scheduledAt,
+      schedule: { kind: "at", at: new Date(scheduledAt).toISOString() },
+      payload: { kind: "agentTurn", message: "remind me" },
+      state: { nextRunAtMs: scheduledAt },
+    });
+    await writeCronJobs(store.storePath, [cronJob]);
+
+    let now = scheduledAt;
+    const runIsolatedAgentJob = vi.fn(async () => {
+      await writeCronJobs(store.storePath, [
+        {
+          ...cronJob,
+          updatedAtMs: scheduledAt + 1,
+          schedule: { kind: "at", at: "not-a-valid-timestamp" },
+          state: { ...cronJob.state, nextRunAtMs: scheduledAt },
+        },
+      ]);
+      return {
+        status: "error" as const,
+        error: "429 rate limit exceeded",
+      };
+    });
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => now,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob,
+      cronConfig: {
+        retry: { maxAttempts: 1, backoffMs: [1000], retryOn: ["rate_limit"] },
+      },
+    });
+
+    await onTimer(state);
+
+    const job = state.store?.jobs.find((entry) => entry.id === jobId);
+    expect(job).toBeDefined();
+    expect(job!.enabled).toBe(true);
+    expect(job!.state.lastStatus).toBe("error");
+    expect(job!.state.scheduleErrorCount).toBe(1);
+    expect(job!.state.nextRunAtMs).toBeUndefined();
+    expect(nextWakeAtMs(state)).toBe(now + 2000);
+    expect(runIsolatedAgentJob).toHaveBeenCalledTimes(1);
+  });
+
   it("#38822: one-shot job retries Bedrock too-many-tokens-per-day errors", async () => {
     const store = makeStorePath();
     const scheduledAt = Date.parse("2026-03-08T10:00:00.000Z");

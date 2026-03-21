@@ -383,7 +383,15 @@ export function applyJobResult(
         const transient = isTransientCronError(result.error, retryConfig.retryOn);
         // consecutiveErrors is always set to ≥1 by the increment block above.
         const consecutive = job.state.consecutiveErrors;
-        if (transient && consecutive <= retryConfig.maxAttempts) {
+        if (skipImmediateScheduleRecompute) {
+          state.deps.log.info(
+            {
+              jobId: job.id,
+              jobName: job.name,
+            },
+            "cron: preserving external reload repair for one-shot job",
+          );
+        } else if (transient && consecutive <= retryConfig.maxAttempts) {
           // Schedule retry with backoff (#24355).
           const backoff = errorBackoffMs(consecutive, retryConfig.backoffMs);
           job.state.nextRunAtMs = result.endedAt + backoff;
