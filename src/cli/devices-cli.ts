@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { buildGatewayConnectionDetails, callGateway } from "../gateway/call.js";
 import { isLoopbackHost } from "../gateway/net.js";
+import { loadCurrentDeviceAuthStore } from "../infra/device-auth-store.js";
 import {
   approveDevicePairing,
   listDevicePairing,
@@ -66,6 +67,8 @@ type DevicePairingList = {
 
 const FALLBACK_NOTICE = "Direct scope access failed; using local fallback.";
 
+type LocalPairingFallbackMode = "read" | "mutate";
+
 const devicesCallOpts = (cmd: Command, defaults?: { timeoutMs?: number }) =>
   cmd
     .option("--url <url>", "Gateway WebSocket URL (defaults to gateway.remote.url when configured)")
@@ -101,19 +104,40 @@ function normalizeErrorMessage(error: unknown): string {
   return String(error);
 }
 
-function isLocalPairingFallbackError(message: string): boolean {
+function isExplicitPairingFallbackError(message: string): boolean {
+  return message.includes("pairing required") || message.includes("not-paired");
+}
+
+function isNormalClosurePairingFallbackError(message: string): boolean {
   return (
-    message.includes("pairing required") ||
-    message.includes("not-paired") ||
-    (message.includes("gateway closed") &&
-      message.includes("normal closure") &&
-      message.includes("no close reason"))
+    message.includes("gateway closed") &&
+    message.includes("normal closure") &&
+    message.includes("no close reason")
   );
 }
 
-function shouldUseLocalPairingFallback(opts: DevicesRpcOpts, error: unknown): boolean {
+function hasStoredLocalDeviceAuthToken(): boolean {
+  const store = loadCurrentDeviceAuthStore();
+  return Object.keys(store?.tokens ?? {}).length > 0;
+}
+
+function shouldUseLocalPairingFallback(
+  opts: DevicesRpcOpts,
+  error: unknown,
+  mode: LocalPairingFallbackMode,
+): boolean {
   const message = normalizeErrorMessage(error).toLowerCase();
-  if (!isLocalPairingFallbackError(message)) {
+  const isExplicitPairingError = isExplicitPairingFallbackError(message);
+  const isNormalClosureError = isNormalClosurePairingFallbackError(message);
+  if (!isExplicitPairingError && !isNormalClosureError) {
+    return false;
+  }
+  if (
+    mode === "mutate" &&
+    isNormalClosureError &&
+    !isExplicitPairingError &&
+    hasStoredLocalDeviceAuthToken()
+  ) {
     return false;
   }
   if (typeof opts.url === "string" && opts.url.trim().length > 0) {
@@ -141,11 +165,12 @@ function redactLocalPairedDevice(device: InfraPairedDevice): PairedDevice {
 }
 
 async function listPairingWithFallback(opts: DevicesRpcOpts): Promise<DevicePairingList> {
-  return (await loadPairingWithFallback(opts)).list;
+  return (await loadPairingWithFallback(opts, "read")).list;
 }
 
 async function loadPairingWithFallback(
   opts: DevicesRpcOpts,
+  mode: LocalPairingFallbackMode,
 ): Promise<{ list: DevicePairingList; isLocal: boolean }> {
   try {
     return {
@@ -153,7 +178,7 @@ async function loadPairingWithFallback(
       isLocal: false,
     };
   } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error)) {
+    if (!shouldUseLocalPairingFallback(opts, error, mode)) {
       throw error;
     }
     if (opts.json !== true) {
@@ -177,7 +202,7 @@ async function approvePairingWithFallback(
   try {
     return await callGatewayCli("device.pair.approve", opts, { requestId });
   } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error)) {
+    if (!shouldUseLocalPairingFallback(opts, error, "mutate")) {
       throw error;
     }
     if (opts.json !== true) {
@@ -201,7 +226,7 @@ async function removePairedDeviceWithFallback(
   try {
     return await callGatewayCli("device.pair.remove", opts, { deviceId });
   } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error)) {
+    if (!shouldUseLocalPairingFallback(opts, error, "mutate")) {
       throw error;
     }
     if (opts.json !== true) {
@@ -218,7 +243,7 @@ async function rejectPairingWithFallback(
   try {
     return await callGatewayCli("device.pair.reject", opts, { requestId });
   } catch (error) {
-    if (!shouldUseLocalPairingFallback(opts, error)) {
+    if (!shouldUseLocalPairingFallback(opts, error, "mutate")) {
       throw error;
     }
     if (opts.json !== true) {
@@ -400,7 +425,7 @@ export function registerDevicesCli(program: Command) {
           defaultRuntime.exit(1);
           return;
         }
-        const { list, isLocal } = await loadPairingWithFallback(opts);
+        const { list, isLocal } = await loadPairingWithFallback(opts, "mutate");
         const removedDeviceIds: string[] = [];
         const rejectedRequestIds: string[] = [];
         const paired = Array.isArray(list.paired) ? list.paired : [];
@@ -464,7 +489,9 @@ export function registerDevicesCli(program: Command) {
       .action(async (requestId: string | undefined, opts: DevicesRpcOpts) => {
         let resolvedRequestId = requestId?.trim();
         if (!resolvedRequestId || opts.latest) {
-          const latest = selectLatestPendingRequest((await listPairingWithFallback(opts)).pending);
+          const latest = selectLatestPendingRequest(
+            (await loadPairingWithFallback(opts, "mutate")).list.pending,
+          );
           resolvedRequestId = latest?.requestId?.trim();
         }
         if (!resolvedRequestId) {
