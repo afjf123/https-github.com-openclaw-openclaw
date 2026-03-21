@@ -24,8 +24,21 @@ function resolveExternalRepairComputeBaseMs(params: {
   nowMs: number;
   reloadedUpdatedAtMs: number;
   previousUpdatedAtMs: number;
+  previousEnabled: boolean;
+  reloadedEnabled: boolean;
+  scheduleChanged: boolean;
 }): number {
-  const { nowMs, reloadedUpdatedAtMs, previousUpdatedAtMs } = params;
+  const {
+    nowMs,
+    reloadedUpdatedAtMs,
+    previousUpdatedAtMs,
+    previousEnabled,
+    reloadedEnabled,
+    scheduleChanged,
+  } = params;
+  if (!scheduleChanged && reloadedEnabled && !previousEnabled) {
+    return nowMs;
+  }
   if (!Number.isFinite(reloadedUpdatedAtMs)) {
     return nowMs;
   }
@@ -86,6 +99,9 @@ function repairNextRunsAfterExternalReload(params: {
       nowMs: now,
       reloadedUpdatedAtMs: job.updatedAtMs,
       previousUpdatedAtMs: previous.updatedAtMs,
+      previousEnabled: previous.enabled,
+      reloadedEnabled: job.enabled,
+      scheduleChanged,
     });
     let nextRunAtMs: number | undefined;
     try {

@@ -135,6 +135,47 @@ describe("forceReload repairs externally changed schedules", () => {
     expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(Date.parse("2026-03-19T12:02:00.000Z"));
   });
 
+  it("recomputes pure enable reloads from now instead of the older edit time", async () => {
+    const store = await makeStorePath();
+    const nowMs = Date.parse("2026-03-19T12:10:00.000Z");
+    const jobId = "external-enable-delayed-observe";
+
+    const createJob = (params: { enabled: boolean; updatedAtMs: number }) =>
+      createCronJob({
+        id: jobId,
+        expr: "* * * * *",
+        enabled: params.enabled,
+        updatedAtMs: params.updatedAtMs,
+        nextRunAtMs: undefined,
+      });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [createJob({ enabled: false, updatedAtMs: Date.parse("2026-03-19T12:00:00.000Z") })],
+    });
+
+    const state = createCronServiceState({
+      cronEnabled: true,
+      storePath: store.storePath,
+      log: noopLogger,
+      nowMs: () => nowMs,
+      enqueueSystemEvent: vi.fn(),
+      requestHeartbeatNow: vi.fn(),
+      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    });
+
+    await ensureLoaded(state, { skipRecompute: true });
+
+    await writeCronStoreSnapshot({
+      storePath: store.storePath,
+      jobs: [createJob({ enabled: true, updatedAtMs: Date.parse("2026-03-19T12:01:00.000Z") })],
+    });
+
+    await ensureLoaded(state, { forceReload: true, skipRecompute: true });
+
+    expect(state.store?.jobs[0]?.state.nextRunAtMs).toBe(Date.parse("2026-03-19T12:11:00.000Z"));
+  });
+
   it("does not repair when a cron rewrite only changes equivalent defaults", async () => {
     const store = await makeStorePath();
     const nowMs = Date.parse("2026-03-19T09:00:00.000Z");
