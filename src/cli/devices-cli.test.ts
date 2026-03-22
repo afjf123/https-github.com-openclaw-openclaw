@@ -7,9 +7,12 @@ const buildGatewayConnectionDetails = vi.fn(() => ({
   urlSource: "local loopback",
   message: "",
 }));
+const resolveGatewayCredentialsWithSecretInputs = vi.fn();
 const listDevicePairing = vi.fn();
 const approveDevicePairing = vi.fn();
 const summarizeDeviceTokens = vi.fn();
+const loadConfig = vi.fn(() => ({ gateway: {} }));
+const loadOrCreateDeviceIdentity = vi.fn(() => ({ deviceId: "device-1" }));
 const loadCurrentDeviceAuthStore = vi.fn();
 const withProgress = vi.fn(async (_opts: unknown, fn: () => Promise<unknown>) => await fn());
 const runtime = {
@@ -21,6 +24,7 @@ const runtime = {
 vi.mock("../gateway/call.js", () => ({
   callGateway,
   buildGatewayConnectionDetails,
+  resolveGatewayCredentialsWithSecretInputs,
 }));
 
 vi.mock("./progress.js", () => ({
@@ -35,6 +39,14 @@ vi.mock("../infra/device-pairing.js", () => ({
 
 vi.mock("../infra/device-auth-store.js", () => ({
   loadCurrentDeviceAuthStore,
+}));
+
+vi.mock("../config/config.js", () => ({
+  loadConfig,
+}));
+
+vi.mock("../infra/device-identity.js", () => ({
+  loadOrCreateDeviceIdentity,
 }));
 
 vi.mock("../runtime.js", () => ({
@@ -327,11 +339,15 @@ describe("devices cli local fallback", () => {
     expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Approved"));
   });
 
-  it("does not use local approve fallback for normal closures when a local auth token exists", async () => {
-    callGateway.mockRejectedValueOnce(
-      new Error("gateway closed (1000 normal closure): no close reason"),
-    );
-    loadCurrentDeviceAuthStore.mockReturnValueOnce({
+  it("uses local approve fallback with caller scopes for a matching local operator token", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [{ requestId: "req-latest", deviceId: "device-1", publicKey: "pk", ts: 2 }],
+      paired: [],
+    });
+    loadCurrentDeviceAuthStore.mockReturnValue({
       version: 1,
       deviceId: "device-1",
       tokens: {
@@ -343,6 +359,42 @@ describe("devices cli local fallback", () => {
         },
       },
     });
+    approveDevicePairing.mockResolvedValueOnce({
+      status: "approved",
+      requestId: "req-latest",
+      device: {
+        deviceId: "device-1",
+        publicKey: "pk",
+        approvedAtMs: 1,
+        createdAtMs: 1,
+      },
+    });
+
+    await runDevicesApprove(["--latest"]);
+
+    expect(approveDevicePairing).toHaveBeenCalledWith("req-latest", {
+      callerScopes: ["operator.read"],
+    });
+  });
+
+  it("does not use local approve fallback for normal closures when explicit shared auth exists", async () => {
+    callGateway.mockRejectedValueOnce(
+      new Error("gateway closed (1000 normal closure): no close reason"),
+    );
+
+    await expect(runDevicesApprove(["--latest", "--token", "shared-secret"])).rejects.toThrow(
+      "normal closure",
+    );
+
+    expect(listDevicePairing).not.toHaveBeenCalled();
+    expect(approveDevicePairing).not.toHaveBeenCalled();
+  });
+
+  it("does not use local approve fallback for normal closures when config shared auth resolves", async () => {
+    callGateway.mockRejectedValueOnce(
+      new Error("gateway closed (1000 normal closure): no close reason"),
+    );
+    resolveGatewayCredentialsWithSecretInputs.mockResolvedValueOnce({ token: "shared-secret" });
 
     await expect(runDevicesApprove(["--latest"])).rejects.toThrow("normal closure");
 
@@ -383,6 +435,80 @@ describe("devices cli local fallback", () => {
     await runDevicesApprove(["--latest"]);
 
     expect(approveDevicePairing).toHaveBeenCalledWith("req-latest");
+  });
+
+  it("still uses local approve fallback when the stored operator token belongs to another device", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [{ requestId: "req-latest", deviceId: "device-1", publicKey: "pk", ts: 2 }],
+      paired: [],
+    });
+    approveDevicePairing.mockResolvedValueOnce({
+      status: "approved",
+      requestId: "req-latest",
+      device: {
+        deviceId: "device-1",
+        publicKey: "pk",
+        approvedAtMs: 1,
+        createdAtMs: 1,
+      },
+    });
+    loadCurrentDeviceAuthStore.mockReturnValue({
+      version: 1,
+      deviceId: "stale-device",
+      tokens: {
+        operator: {
+          token: "secret",
+          role: "operator",
+          scopes: ["operator.read"],
+          updatedAtMs: 1,
+        },
+      },
+    });
+
+    await runDevicesApprove(["--latest"]);
+
+    expect(approveDevicePairing).toHaveBeenCalledWith("req-latest");
+  });
+
+  it("surfaces missing scopes when local approve fallback rejects the request", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [
+        {
+          requestId: "req-latest",
+          deviceId: "device-1",
+          publicKey: "pk",
+          scopes: ["operator.admin"],
+          ts: 2,
+        },
+      ],
+      paired: [],
+    });
+    loadCurrentDeviceAuthStore.mockReturnValue({
+      version: 1,
+      deviceId: "device-1",
+      tokens: {
+        operator: {
+          token: "secret",
+          role: "operator",
+          scopes: ["operator.read"],
+          updatedAtMs: 1,
+        },
+      },
+    });
+    approveDevicePairing.mockResolvedValueOnce({
+      status: "forbidden",
+      missingScope: "operator.admin",
+    });
+
+    await expect(runDevicesApprove(["--latest"])).rejects.toThrow("missing scope: operator.admin");
+
+    expect(runtime.log).not.toHaveBeenCalledWith(expect.stringContaining("Approved"));
   });
 
   it("does not use local clear fallback when list returns pairing required", async () => {
@@ -443,6 +569,12 @@ afterEach(() => {
   approveDevicePairing.mockResolvedValue(undefined);
   summarizeDeviceTokens.mockReset();
   summarizeDeviceTokens.mockReturnValue(undefined);
+  resolveGatewayCredentialsWithSecretInputs.mockReset();
+  resolveGatewayCredentialsWithSecretInputs.mockResolvedValue({});
+  loadConfig.mockReset();
+  loadConfig.mockReturnValue({ gateway: {} });
+  loadOrCreateDeviceIdentity.mockReset();
+  loadOrCreateDeviceIdentity.mockReturnValue({ deviceId: "device-1" });
   loadCurrentDeviceAuthStore.mockReset();
   loadCurrentDeviceAuthStore.mockReturnValue(null);
   withProgress.mockReset();
