@@ -5,6 +5,7 @@ import {
   callGateway,
   resolveGatewayCredentialsWithSecretInputs,
 } from "../gateway/call.js";
+import { authorizeOperatorScopesForMethod } from "../gateway/method-scopes.js";
 import { isLoopbackHost } from "../gateway/net.js";
 import { loadCurrentDeviceAuthStore } from "../infra/device-auth-store.js";
 import { loadOrCreateDeviceIdentity } from "../infra/device-identity.js";
@@ -12,6 +13,7 @@ import {
   approveDevicePairing,
   listDevicePairing,
   summarizeDeviceTokens,
+  verifyDeviceToken,
   type PairedDevice as InfraPairedDevice,
 } from "../infra/device-pairing.js";
 import { formatTimeAgo } from "../infra/format-time/format-relative.ts";
@@ -156,9 +158,25 @@ async function resolveMutatingPairingFallbackAuth(
     return { suppressNormalClosureFallback: false };
   }
 
+  const callerScopes = Array.isArray(operatorToken.scopes) ? operatorToken.scopes : [];
+  const scopeAuth = authorizeOperatorScopesForMethod("device.pair.approve", callerScopes);
+  if (!scopeAuth.allowed) {
+    return { suppressNormalClosureFallback: true };
+  }
+
+  const verified = await verifyDeviceToken({
+    deviceId: currentDeviceId,
+    token: operatorToken.token,
+    role: "operator",
+    scopes: callerScopes,
+  });
+  if (!verified.ok) {
+    return { suppressNormalClosureFallback: true };
+  }
+
   return {
     suppressNormalClosureFallback: false,
-    callerScopes: Array.isArray(operatorToken.scopes) ? operatorToken.scopes : [],
+    callerScopes,
   };
 }
 
@@ -257,6 +275,9 @@ async function approvePairingWithFallback(
       ? await approveDevicePairing(requestId, { callerScopes: fallbackAuth.callerScopes })
       : await approveDevicePairing(requestId);
     if (!approved) {
+      if (fallbackAuth) {
+        throw error;
+      }
       return null;
     }
     if (approved.status === "forbidden") {

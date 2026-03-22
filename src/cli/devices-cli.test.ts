@@ -11,6 +11,7 @@ const resolveGatewayCredentialsWithSecretInputs = vi.fn();
 const listDevicePairing = vi.fn();
 const approveDevicePairing = vi.fn();
 const summarizeDeviceTokens = vi.fn();
+const verifyDeviceToken = vi.fn();
 const loadConfig = vi.fn(() => ({ gateway: {} }));
 const loadOrCreateDeviceIdentity = vi.fn(() => ({ deviceId: "device-1" }));
 const loadCurrentDeviceAuthStore = vi.fn();
@@ -35,6 +36,7 @@ vi.mock("../infra/device-pairing.js", () => ({
   listDevicePairing,
   approveDevicePairing,
   summarizeDeviceTokens,
+  verifyDeviceToken,
 }));
 
 vi.mock("../infra/device-auth-store.js", () => ({
@@ -354,11 +356,12 @@ describe("devices cli local fallback", () => {
         operator: {
           token: "secret",
           role: "operator",
-          scopes: ["operator.read"],
+          scopes: ["operator.pairing"],
           updatedAtMs: 1,
         },
       },
     });
+    verifyDeviceToken.mockResolvedValueOnce({ ok: true });
     approveDevicePairing.mockResolvedValueOnce({
       status: "approved",
       requestId: "req-latest",
@@ -373,8 +376,31 @@ describe("devices cli local fallback", () => {
     await runDevicesApprove(["--latest"]);
 
     expect(approveDevicePairing).toHaveBeenCalledWith("req-latest", {
-      callerScopes: ["operator.read"],
+      callerScopes: ["operator.pairing"],
     });
+  });
+
+  it("does not use local approve fallback for normal closures when the operator token lacks pairing scope", async () => {
+    callGateway.mockRejectedValueOnce(
+      new Error("gateway closed (1000 normal closure): no close reason"),
+    );
+    loadCurrentDeviceAuthStore.mockReturnValue({
+      version: 1,
+      deviceId: "device-1",
+      tokens: {
+        operator: {
+          token: "secret",
+          role: "operator",
+          scopes: ["operator.read"],
+          updatedAtMs: 1,
+        },
+      },
+    });
+
+    await expect(runDevicesApprove(["--latest"])).rejects.toThrow("normal closure");
+
+    expect(verifyDeviceToken).not.toHaveBeenCalled();
+    expect(approveDevicePairing).not.toHaveBeenCalled();
   });
 
   it("does not use local approve fallback for normal closures when explicit shared auth exists", async () => {
@@ -473,6 +499,29 @@ describe("devices cli local fallback", () => {
     expect(approveDevicePairing).toHaveBeenCalledWith("req-latest");
   });
 
+  it("does not use local approve fallback when the matching operator token no longer verifies", async () => {
+    callGateway.mockRejectedValueOnce(
+      new Error("gateway closed (1000 normal closure): no close reason"),
+    );
+    loadCurrentDeviceAuthStore.mockReturnValue({
+      version: 1,
+      deviceId: "device-1",
+      tokens: {
+        operator: {
+          token: "secret",
+          role: "operator",
+          scopes: ["operator.pairing"],
+          updatedAtMs: 1,
+        },
+      },
+    });
+    verifyDeviceToken.mockResolvedValueOnce({ ok: false, reason: "token-revoked" });
+
+    await expect(runDevicesApprove(["--latest"])).rejects.toThrow("normal closure");
+
+    expect(approveDevicePairing).not.toHaveBeenCalled();
+  });
+
   it("surfaces missing scopes when local approve fallback rejects the request", async () => {
     callGateway
       .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
@@ -496,11 +545,12 @@ describe("devices cli local fallback", () => {
         operator: {
           token: "secret",
           role: "operator",
-          scopes: ["operator.read"],
+          scopes: ["operator.pairing"],
           updatedAtMs: 1,
         },
       },
     });
+    verifyDeviceToken.mockResolvedValueOnce({ ok: true });
     approveDevicePairing.mockResolvedValueOnce({
       status: "forbidden",
       missingScope: "operator.admin",
@@ -509,6 +559,34 @@ describe("devices cli local fallback", () => {
     await expect(runDevicesApprove(["--latest"])).rejects.toThrow("missing scope: operator.admin");
 
     expect(runtime.log).not.toHaveBeenCalledWith(expect.stringContaining("Approved"));
+  });
+
+  it("preserves the original normal-closure error when the local retry sees no pending request", async () => {
+    callGateway
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"))
+      .mockRejectedValueOnce(new Error("gateway closed (1000 normal closure): no close reason"));
+    listDevicePairing.mockResolvedValueOnce({
+      pending: [{ requestId: "req-latest", deviceId: "device-1", publicKey: "pk", ts: 2 }],
+      paired: [],
+    });
+    loadCurrentDeviceAuthStore.mockReturnValue({
+      version: 1,
+      deviceId: "device-1",
+      tokens: {
+        operator: {
+          token: "secret",
+          role: "operator",
+          scopes: ["operator.pairing"],
+          updatedAtMs: 1,
+        },
+      },
+    });
+    verifyDeviceToken.mockResolvedValueOnce({ ok: true });
+    approveDevicePairing.mockResolvedValueOnce(null);
+
+    await expect(runDevicesApprove(["--latest"])).rejects.toThrow("normal closure");
+
+    expect(runtime.error).not.toHaveBeenCalledWith("unknown requestId");
   });
 
   it("does not use local clear fallback when list returns pairing required", async () => {
@@ -569,6 +647,8 @@ afterEach(() => {
   approveDevicePairing.mockResolvedValue(undefined);
   summarizeDeviceTokens.mockReset();
   summarizeDeviceTokens.mockReturnValue(undefined);
+  verifyDeviceToken.mockReset();
+  verifyDeviceToken.mockResolvedValue({ ok: true });
   resolveGatewayCredentialsWithSecretInputs.mockReset();
   resolveGatewayCredentialsWithSecretInputs.mockResolvedValue({});
   loadConfig.mockReset();
