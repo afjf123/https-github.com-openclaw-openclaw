@@ -528,7 +528,7 @@ async function executeSystemRunPhase(
       });
       for (const pattern of patterns) {
         if (pattern) {
-          addAllowlistEntry(phase.approvals.file, phase.agentId, pattern);
+          addAllowlistEntry(phase.approvals.file, phase.agentId, pattern, "node");
         }
       }
     }
@@ -547,6 +547,7 @@ async function executeSystemRunPhase(
         match,
         phase.commandText,
         phase.segments[0]?.resolution?.resolvedPath,
+        "node",
       );
     }
   }
