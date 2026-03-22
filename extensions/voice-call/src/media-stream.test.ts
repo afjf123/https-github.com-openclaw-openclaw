@@ -244,6 +244,7 @@ describe("MediaStreamHandler security hardening", () => {
       const ws = await connectWs(server.url);
       ws.close(1000, "forged\nline\r\tentry");
       await waitForClose(ws);
+      await flush();
 
       const closeLog = logSpy.mock.calls
         .map((call) => call[0])
