@@ -195,7 +195,11 @@ function shouldStripOpenAIStrictFlag(model: {
   if (model.compat?.supportsStrictMode === false) {
     return true;
   }
-  if (model.api !== "openai-completions" && model.api !== "openai-responses") {
+  if (
+    model.api !== "openai-completions" &&
+    model.api !== "openai-responses" &&
+    model.api !== "openai-codex-responses"
+  ) {
     return false;
   }
   // Missing baseUrl means pi-ai will use the default OpenAI endpoint, so keep

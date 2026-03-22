@@ -4,8 +4,10 @@ import { captureEnv } from "../../test-utils/env.js";
 import { runExtraParamsCase } from "./extra-params.test-support.js";
 
 function makeModel(
-  overrides: Partial<Model<"openai-completions"> | Model<"openai-responses">>,
-): Model<"openai-completions"> | Model<"openai-responses"> {
+  overrides: Partial<
+    Model<"openai-completions"> | Model<"openai-responses"> | Model<"openai-codex-responses">
+  >,
+): Model<"openai-completions"> | Model<"openai-responses"> | Model<"openai-codex-responses"> {
   return {
     name: "test-model",
     reasoning: false,
@@ -14,7 +16,7 @@ function makeModel(
     contextWindow: 128_000,
     maxTokens: 8_192,
     ...overrides,
-  } as Model<"openai-completions"> | Model<"openai-responses">;
+  } as Model<"openai-completions"> | Model<"openai-responses"> | Model<"openai-codex-responses">;
 }
 
 function applyAndCapture(params: {
@@ -197,5 +199,34 @@ describe("extra-params: OpenAI-compatible tool payloads", () => {
     };
 
     expect(payload.tools?.[0]?.function?.strict).toBe(true);
+  });
+
+  it("strips function.strict for non-native openai-codex-responses endpoints", () => {
+    const payload = runExtraParamsCase({
+      applyProvider: "openai-codex",
+      applyModelId: "gpt-5.4",
+      model: makeModel({
+        api: "openai-codex-responses",
+        provider: "openai-codex",
+        id: "gpt-5.4",
+        baseUrl: "https://proxy.example.com/backend-api",
+      }) as Model<"openai-codex-responses">,
+      payload: {
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "web_search",
+              parameters: { type: "object", properties: {} },
+              strict: true,
+            },
+          },
+        ],
+      },
+    }).payload as {
+      tools?: Array<{ function?: Record<string, unknown> }>;
+    };
+
+    expect(payload.tools?.[0]?.function).not.toHaveProperty("strict");
   });
 });
