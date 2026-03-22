@@ -1630,6 +1630,39 @@ export async function runEmbeddedAttempt(
   const resolvedWorkspace = resolveUserPath(params.workspaceDir);
   const prevCwd = process.cwd();
   const runAbortController = new AbortController();
+
+  // ── Expose live handle to outer wrapper BEFORE any await ──────────────────
+  // This is synchronous: the outer wrapper can read attemptRef.current immediately
+  // after the await runEmbeddedAttempt(...) returns, and can forward
+  // queueMessage/isStreaming/isCompacting/abort to the in-flight attempt.
+  // The attempt-local queueHandle and abortRun are written here, before any
+  // await, so the outer wrapper is never a no-op during first-attempt execution.
+  if (params.attemptRef) {
+    const queueHandlePlaceholder: EmbeddedPiQueueHandle = {
+      queueMessage: async (_text: string) => {
+        // Will be overwritten with real queueHandle below after activeSession is set up
+      },
+      isStreaming: () => false,
+      isCompacting: () => false,
+      abort: () => runAbortController.abort(),
+    };
+    params.attemptRef.current = {
+      queueHandle: queueHandlePlaceholder,
+      abortRun: (isTimeout?: boolean, reason?: unknown) => {
+        // Write to abortedState BEFORE aborting, so the state is preserved
+        // even if the abort happens during the startup/bootstrap window
+        // (before aborted/timedOut variables are initialized).
+        if (params.attemptRef?.current) {
+          params.attemptRef.current.abortedState = {
+            aborted: true,
+            timedOut: isTimeout ?? false,
+            reason: reason ?? (isTimeout ? makeTimeoutAbortReason() : undefined),
+          };
+        }
+        runAbortController.abort(reason ?? (isTimeout ? makeTimeoutAbortReason() : undefined));
+      },
+    };
+  }
   // Proxy bootstrap must happen before timeout tuning so the timeouts wrap the
   // active EnvHttpProxyAgent instead of being replaced by a bare proxy dispatcher.
   ensureGlobalUndiciEnvProxyDispatcher();
@@ -2457,9 +2490,12 @@ export async function runEmbeddedAttempt(
         throw err;
       }
 
-      let aborted = Boolean(params.abortSignal?.aborted);
+      // Check abortedState first (written by placeholder abort during startup window)
+      // before falling back to params.abortSignal.
+      const initialAbortedState = params.attemptRef?.current?.abortedState;
+      let aborted = initialAbortedState?.aborted ?? Boolean(params.abortSignal?.aborted);
       let yieldAborted = false;
-      let timedOut = false;
+      let timedOut = initialAbortedState?.timedOut ?? false;
       let timedOutDuringCompaction = false;
       const getAbortReason = (signal: AbortSignal): unknown =>
         "reason" in signal ? (signal as { reason?: unknown }).reason : undefined;
@@ -2493,6 +2529,14 @@ export async function runEmbeddedAttempt(
         if (isTimeout) {
           timedOut = true;
         }
+        // Also write to abortedState so outer can read it (for canceled path detection)
+        if (params.attemptRef?.current) {
+          params.attemptRef.current.abortedState = {
+            aborted: true,
+            timedOut,
+            reason: reason ?? (isTimeout ? makeTimeoutAbortReason() : undefined),
+          };
+        }
         if (isTimeout) {
           runAbortController.abort(reason ?? makeTimeoutAbortReason());
         } else {
@@ -2501,6 +2545,12 @@ export async function runEmbeddedAttempt(
         abortCompaction();
         void activeSession.abort();
       };
+      // ── Point attemptRef.abortRun at the real abortRun immediately ───
+      // This replaces the placeholder set at the top of the function.
+      // From this point on, outer abort → attemptRef.abortRun → real abortRun with full semantics.
+      if (params.attemptRef?.current) {
+        params.attemptRef.current.abortRun = abortRun;
+      }
       const abortable = <T>(promise: Promise<T>): Promise<T> => {
         const signal = runAbortController.signal;
         if (signal.aborted) {
@@ -2567,7 +2617,12 @@ export async function runEmbeddedAttempt(
         getCompactionCount,
       } = subscription;
 
-      const queueHandle: EmbeddedPiQueueHandle = {
+      // Use the outer queueHandle when provided. This is the SAME object that outer
+      // registered with setActiveEmbeddedRun at the start of the run loop.
+      // Calling setActiveEmbeddedRun here with the same object is a no-op (duplicate
+      // registration), so it is safe. The key guarantee: the same handle is used for
+      // registration (by outer), lifetime (by attempt), and cleanup (by outer finally).
+      const queueHandle: EmbeddedPiQueueHandle = params.queueHandle ?? {
         queueMessage: async (text: string) => {
           await activeSession.steer(text);
         },
@@ -2575,7 +2630,15 @@ export async function runEmbeddedAttempt(
         isCompacting: () => subscription.isCompacting(),
         abort: abortRun,
       };
+      // Always register; when params.queueHandle is provided it is the same object
+      // already registered by the outer, so this is a safe no-op duplicate registration.
       setActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
+      // ── Update attemptRef with live queueHandle (overwrites placeholder) ───
+      // activeSession is now set up, so this queueHandle has real steering/streaming.
+      // Outer wrapper will read this immediately after await returns.
+      if (params.attemptRef?.current) {
+        params.attemptRef.current.queueHandle = queueHandle;
+      }
 
       let abortWarnTimer: NodeJS.Timeout | undefined;
       const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
@@ -3113,7 +3176,19 @@ export async function runEmbeddedAttempt(
             `CRITICAL: unsubscribe failed, possible resource leak: runId=${params.runId} ${String(err)}`,
           );
         }
-        clearActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
+        // When deferActiveRunCleanup is true, the outer run handles cleanup via the
+        // stable queueHandle. When false, clean up immediately (backward compat).
+        // In both cases: if cleanup throws, log but don't rethrow so the outer
+        // finally can still run.
+        if (!params.deferActiveRunCleanup) {
+          try {
+            clearActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
+          } catch (err) {
+            log.warn(
+              `attempt clearActiveEmbeddedRun failed (will be retried by outer): runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+            );
+          }
+        }
         params.abortSignal?.removeEventListener?.("abort", onAbort);
       }
 
@@ -3183,6 +3258,9 @@ export async function runEmbeddedAttempt(
         // Client tool call detected (OpenResponses hosted tools)
         clientToolCall: clientToolCallDetected ?? undefined,
         yieldDetected: yieldDetected || undefined,
+        // Pass the attempt's queueHandle back to the outer run so it can
+        // forward queueMessage/isStreaming/isCompacting to the current attempt.
+        queueHandle,
       };
     } finally {
       // Always tear down the session (and release the lock) before we leave this attempt.

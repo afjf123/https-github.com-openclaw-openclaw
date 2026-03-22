@@ -75,6 +75,11 @@ import { createFailoverDecisionLogger } from "./run/failover-observation.js";
 import type { RunEmbeddedPiAgentParams } from "./run/params.js";
 import { buildEmbeddedRunPayloads } from "./run/payloads.js";
 import {
+  clearActiveEmbeddedRun,
+  setActiveEmbeddedRun,
+  type EmbeddedPiQueueHandle,
+} from "./runs.js";
+import {
   truncateOversizedToolResultsInSession,
   sessionLikelyHasOversizedToolResults,
 } from "./tool-result-truncation.js";
@@ -881,6 +886,89 @@ export async function runEmbeddedPiAgent(
       // repeated initialization/connection overhead per attempt.
       ensureContextEnginesInitialized();
       const contextEngine = await resolveContextEngine(params.config);
+
+      // Stable queueHandle + abort controller for the outer run lifecycle.
+      // queueHandle.abort is stable but calls the CURRENT controller's abort.
+      // After each retry, we swap the controller so the next iteration gets a fresh signal.
+      let currentAbortController = new AbortController();
+      // Mutable container passed to the attempt. The attempt writes its live
+      // queueHandle and abortRun here SYNCHRONOUSLY (before any await), so the outer
+      // wrapper can forward queueMessage/isStreaming/isCompacting/abort to the in-flight
+      // attempt immediately — not just after the await returns.
+      const attemptRef: {
+        current?: {
+          queueHandle: EmbeddedPiQueueHandle;
+          abortRun: (isTimeout?: boolean, reason?: unknown) => void;
+        };
+      } = {};
+      // Stable outer wrapper. All forwarding reads directly from attemptRef.current
+      // (the live in-flight attempt handle), so it works even during first attempt.
+      const queueHandle: EmbeddedPiQueueHandle = {
+        queueMessage: async (text: string) => {
+          // Forward to the current attempt's live handle; no-op if no attempt is running.
+          if (attemptRef.current?.queueHandle) {
+            await attemptRef.current.queueHandle.queueMessage(text);
+          }
+        },
+        isStreaming: () => attemptRef.current?.queueHandle?.isStreaming() ?? false,
+        isCompacting: () => attemptRef.current?.queueHandle?.isCompacting() ?? false,
+        abort: (isTimeout?: boolean, reason?: unknown) => {
+          // Forward to the attempt's real abortRun if available (has full semantics:
+          // sets aborted/timedOut, cancels compaction, aborts activeSession).
+          // Also write to abortedState so the attempt can read the reason.
+          if (attemptRef.current) {
+            attemptRef.current.abortedState = {
+              aborted: true,
+              timedOut: isTimeout ?? false,
+              reason:
+                reason ??
+                (isTimeout
+                  ? new Error("request timed out", { cause: { name: "TimeoutError" } })
+                  : undefined),
+            };
+            attemptRef.current.abortRun(isTimeout, reason);
+          } else {
+            currentAbortController.abort(
+              reason ?? (isTimeout ? new Error("request timed out") : undefined),
+            );
+          }
+        },
+      };
+      // Register once before the loop; the same queueHandle is reused across retries.
+      setActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
+
+      // Outer abort listener: route through the attempt's abortRun so aborts
+      // immediately stop the in-flight attempt. Also forward the abort reason
+      // (especially important for timeout reasons).
+      const outerAbortHandler = () => {
+        // Extract reason from the abort signal
+        const reason =
+          "reason" in params.abortSignal
+            ? (params.abortSignal as { reason?: unknown }).reason
+            : undefined;
+        // Check if this looks like a timeout (has TimeoutError name or message)
+        const isTimeout =
+          reason instanceof Error &&
+          (reason.name === "TimeoutError" || reason.message.includes("timed out"));
+        if (attemptRef.current) {
+          attemptRef.current.abortedState = {
+            aborted: true,
+            timedOut: isTimeout,
+            reason,
+          };
+          attemptRef.current.abortRun(isTimeout, reason);
+        } else {
+          currentAbortController.abort(reason);
+        }
+      };
+      if (params.abortSignal) {
+        if (params.abortSignal.aborted) {
+          outerAbortHandler();
+        } else {
+          params.abortSignal.addEventListener("abort", outerAbortHandler);
+        }
+      }
+
       try {
         let authRetryPending = false;
         // Hoisted so the retry-limit error path can use the most recent API total.
@@ -980,7 +1068,20 @@ export async function runEmbeddedPiAgent(
             bashElevated: params.bashElevated,
             timeoutMs: params.timeoutMs,
             runId: params.runId,
-            abortSignal: params.abortSignal,
+            // Retry/failover classification happens after the attempt returns.
+            // Keep the run registered until this outer loop decides whether
+            // to continue, so transient retry windows do not look idle.
+            // queueHandle is passed to the attempt so it uses the SAME outer handle object
+            // for its entire lifetime. This guarantees:
+            //   1. setActiveEmbeddedRun registers the outer queueHandle (outer, before loop)
+            //   2. attempt uses the same outer queueHandle (no local creation)
+            //   3. outer finally clears the same outer queueHandle
+            // attemptRef is also passed so the attempt can write live handle / abortRun
+            // synchronously before any await, enabling outer forwarding immediately.
+            attemptRef,
+            queueHandle,
+            deferActiveRunCleanup: true,
+            abortSignal: currentAbortController.signal,
             shouldEmitToolResult: params.shouldEmitToolResult,
             shouldEmitToolOutput: params.shouldEmitToolOutput,
             onPartialReply: params.onPartialReply,
@@ -1011,6 +1112,15 @@ export async function runEmbeddedPiAgent(
             sessionIdUsed,
             lastAssistant,
           } = attempt;
+
+          // The attempt wrote queueHandle/abortRun to attemptRef synchronously.
+          // The outer wrapper reads attemptRef.current directly for forwarding, so no
+          // separate currentAttemptHandle tracking is needed.
+
+          // Swap to a fresh abort controller for the next retry iteration.
+          // This ensures each retry starts with an un-aborted signal.
+          currentAbortController = new AbortController();
+
           bootstrapPromptWarningSignaturesSeen =
             attempt.bootstrapPromptWarningSignaturesSeen ??
             (attempt.bootstrapPromptWarningSignature
@@ -1710,6 +1820,17 @@ export async function runEmbeddedPiAgent(
           };
         }
       } finally {
+        // Outer finally: always clean up the stable queueHandle. This is the
+        // single guaranteed cleanup point regardless of retry/backoff outcome.
+        try {
+          clearActiveEmbeddedRun(params.sessionId, queueHandle, params.sessionKey);
+        } catch (err) {
+          log.warn(
+            `outer clearActiveEmbeddedRun failed: runId=${params.runId} sessionId=${params.sessionId} err=${String(err)}`,
+          );
+        }
+        // Remove outer abort listener to prevent leaks.
+        params.abortSignal?.removeEventListener?.("abort", outerAbortHandler);
         await contextEngine.dispose?.();
         stopRuntimeAuthRefreshTimer();
         process.chdir(prevCwd);
