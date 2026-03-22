@@ -43,13 +43,7 @@ enum HostEnvSecurityPolicy {
         "LD_AUDIT",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
-        "EDITOR",
-        "VISUAL",
-        "PAGER",
-        "BROWSER",
         "PROMPT_COMMAND",
-        "SDKMAN_DIR",
-        "NVM_DIR",
         "GOPATH",
         "CARGO_HOME"
     ]
@@ -81,28 +75,12 @@ enum HostEnvSecurityPolicy {
         "PYTHONSTARTUP",
         "WGETRC",
         "CURL_HOME",
-        "CLASSPATH",
-        "CGO_CFLAGS",
-        "CGO_LDFLAGS",
-        "GOFLAGS",
-        "CORECLR_PROFILER_PATH",
-        "PHPRC",
-        "PHP_INI_SCAN_DIR",
-        "DENO_DIR",
-        "BUN_CONFIG_REGISTRY",
-        "LUA_PATH",
-        "LUA_CPATH",
-        "GEM_HOME",
-        "GEM_PATH",
-        "BUNDLE_GEMFILE",
-        "COMPOSER_HOME",
-        "XDG_CONFIG_HOME"
+        "BROWSER",
+        "SDKMAN_DIR",
+        "NVM_DIR"
     ]
 
     static let blockedOverridePrefixes: [String] = [
-        "GIT_CONFIG_",
-        "NPM_CONFIG_"
-    ] = [
         "GIT_CONFIG_",
         "NPM_CONFIG_"
     ]
