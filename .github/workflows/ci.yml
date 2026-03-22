@@ -196,12 +196,12 @@ jobs:
             task: test
             shard_index: 1
             shard_count: 2
-            command: pnpm canvas:a2ui:bundle && pnpm test
+            command: pnpm test
           - runtime: node
             task: test
             shard_index: 2
             shard_count: 2
-            command: pnpm canvas:a2ui:bundle && pnpm test
+            command: pnpm test
           - runtime: node
             task: extensions
             command: pnpm test:extensions
@@ -216,7 +216,7 @@ jobs:
             command: pnpm protocol:check
           - runtime: bun
             task: test
-            command: pnpm canvas:a2ui:bundle && bunx vitest run --config vitest.unit.config.ts
+            command: bunx vitest run --config vitest.unit.config.ts
           - runtime: node
             task: compat-node22
             node_version: "22.x"
@@ -262,6 +262,14 @@ jobs:
             echo "OPENCLAW_TEST_SHARDS=$SHARD_COUNT" >> "$GITHUB_ENV"
             echo "OPENCLAW_TEST_SHARD_INDEX=$SHARD_INDEX" >> "$GITHUB_ENV"
           fi
+
+      - name: Prepare bundled runtime artifacts
+        if: (github.event_name != 'pull_request' || (matrix.runtime != 'bun' && matrix.task != 'compat-node22')) && matrix.task == 'test'
+        run: |
+          # subpaths.test.ts imports openclaw/plugin-sdk/* through package exports,
+          # which target dist/plugin-sdk/*.js and must exist before unit shards run.
+          pnpm canvas:a2ui:bundle
+          node scripts/tsdown-build.mjs
 
       - name: Run ${{ matrix.task }} (${{ matrix.runtime }})
         if: github.event_name != 'pull_request' || (matrix.runtime != 'bun' && matrix.task != 'compat-node22')
@@ -690,6 +698,11 @@ jobs:
       - name: Build A2UI bundle (Windows)
         if: matrix.task == 'test'
         run: pnpm canvas:a2ui:bundle
+
+      - name: Build bundled runtime artifacts (Windows)
+        if: matrix.task == 'test'
+        run: |
+          node scripts/tsdown-build.mjs
 
       - name: Run ${{ matrix.task }} (${{ matrix.runtime }})
         run: ${{ matrix.command }}
