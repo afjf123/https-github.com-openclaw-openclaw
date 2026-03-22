@@ -291,19 +291,23 @@ async function injectCronDeliveryAwareness(params: {
   if (!awarenessSessionKey) {
     return;
   }
-  await callGateway({
-    method: "chat.inject",
-    params: {
-      sessionKey: awarenessSessionKey,
-      message,
-      label: "Cron delivery",
-      idempotencyKey: buildCronAwarenessIdempotencyKey({
-        runSessionId: params.runSessionId,
+  try {
+    await callGateway({
+      method: "chat.inject",
+      params: {
         sessionKey: awarenessSessionKey,
-      }),
-    },
-    timeoutMs: 10_000,
-  });
+        message,
+        label: "Cron delivery",
+        idempotencyKey: buildCronAwarenessIdempotencyKey({
+          runSessionId: params.runSessionId,
+          sessionKey: awarenessSessionKey,
+        }),
+      },
+      timeoutMs: 10_000,
+    });
+  } catch {
+    // Best-effort; the outbound delivery already succeeded.
+  }
 }
 
 export function resetCompletedDirectCronDeliveriesForTests() {
