@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const gatewayClientState = vi.hoisted(() => ({
   options: null as Record<string, unknown> | null,
   requests: [] as string[],
+  delaysMs: {} as Record<string, number>,
+  errors: {} as Record<string, string>,
 }));
 
 class MockGatewayClient {
@@ -29,6 +31,17 @@ class MockGatewayClient {
 
   async request(method: string): Promise<unknown> {
     gatewayClientState.requests.push(method);
+    const delayMs = gatewayClientState.delaysMs[method];
+    if (typeof delayMs === "number" && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    const error = gatewayClientState.errors[method];
+    if (typeof error === "string") {
+      throw new Error(error);
+    }
+    if (method === "health") {
+      return {};
+    }
     if (method === "system-presence") {
       return [];
     }
@@ -43,6 +56,11 @@ vi.mock("./client.js", () => ({
 const { clampProbeTimeoutMs, probeGateway } = await import("./probe.js");
 
 describe("probeGateway", () => {
+  beforeEach(() => {
+    gatewayClientState.delaysMs = {};
+    gatewayClientState.errors = {};
+  });
+
   it("clamps probe timeout to timer-safe bounds", () => {
     expect(clampProbeTimeoutMs(1)).toBe(250);
     expect(clampProbeTimeoutMs(2_000)).toBe(2_000);
@@ -108,6 +126,62 @@ describe("probeGateway", () => {
     expect(gatewayClientState.requests).toEqual(["system-presence"]);
     expect(result.health).toBeNull();
     expect(result.status).toBeNull();
+    expect(result.configSnapshot).toBeNull();
+  });
+
+  it("times out when health does not finish within the full-probe budget", async () => {
+    gatewayClientState.delaysMs = { health: 2_000 };
+    const result = await probeGateway({
+      url: "ws://127.0.0.1:18789",
+      auth: { token: "secret" },
+      timeoutMs: 100,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("timeout");
+    expect(result.status).toBeNull();
+    expect(result.presence).toBeNull();
+    expect(result.health).toBeNull();
+  });
+
+  it("requires config.get before treating a full probe as successful", async () => {
+    gatewayClientState.delaysMs = {
+      health: 2_000,
+      "config.get": 2_000,
+    };
+    vi.useFakeTimers();
+    try {
+      const probePromise = probeGateway({
+        url: "ws://127.0.0.1:18789",
+        auth: { token: "secret" },
+        timeoutMs: 100,
+      });
+
+      await vi.advanceTimersByTimeAsync(300);
+      const result = await probePromise;
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe("timeout");
+      expect(result.configSnapshot).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails a full probe when health rejects", async () => {
+    gatewayClientState.errors = { health: "health unavailable" };
+
+    const result = await probeGateway({
+      url: "ws://127.0.0.1:18789",
+      auth: { token: "secret" },
+      timeoutMs: 1_000,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("health unavailable");
+    expect(result.health).toBeNull();
+    expect(result.status).toBeNull();
+    expect(result.presence).toBeNull();
     expect(result.configSnapshot).toBeNull();
   });
 });

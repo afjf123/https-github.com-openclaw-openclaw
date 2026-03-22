@@ -305,6 +305,14 @@ describe("buildServiceEnvironment", () => {
     expect(env.TMPDIR).toBe("/var/folders/xw/abc123/T/");
   });
 
+  it("forwards OPENCLAW_HOME into the installed service environment", () => {
+    const env = buildServiceEnvironment({
+      env: { HOME: "/home/user", OPENCLAW_HOME: "/srv/openclaw-home" },
+      port: 18789,
+    });
+    expect(env.OPENCLAW_HOME).toBe("/srv/openclaw-home");
+  });
+
   it("falls back to os.tmpdir when TMPDIR is not set", () => {
     const env = buildServiceEnvironment({
       env: { HOME: "/home/user" },
@@ -523,9 +531,24 @@ describe("resolveGatewayStateDir", () => {
     expect(resolveGatewayStateDir(env)).toBe(path.resolve("/var/lib/openclaw"));
   });
 
+  it("uses legacy CLAWDBOT_STATE_DIR when provided", () => {
+    const env = { HOME: "/Users/test", CLAWDBOT_STATE_DIR: "/var/lib/clawdbot" };
+    expect(resolveGatewayStateDir(env)).toBe(path.resolve("/var/lib/clawdbot"));
+  });
+
   it("expands ~ in OPENCLAW_STATE_DIR", () => {
     const env = { HOME: "/Users/test", OPENCLAW_STATE_DIR: "~/openclaw-state" };
     expect(resolveGatewayStateDir(env)).toBe(path.resolve("/Users/test/openclaw-state"));
+  });
+
+  it("uses OPENCLAW_HOME for the default state dir", () => {
+    const env = { OPENCLAW_HOME: "/srv/openclaw-home", HOME: "/Users/test" };
+    expect(resolveGatewayStateDir(env)).toBe(path.join("/srv/openclaw-home", ".openclaw"));
+  });
+
+  it("expands ~/ in OPENCLAW_HOME before building the default state dir", () => {
+    const env = { OPENCLAW_HOME: "~/svc", HOME: "/Users/test" };
+    expect(resolveGatewayStateDir(env)).toBe(path.join("/Users/test", "svc", ".openclaw"));
   });
 
   it("preserves Windows absolute paths without HOME", () => {

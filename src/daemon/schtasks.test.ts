@@ -1,13 +1,23 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "./test-helpers/schtasks-base-mocks.js";
 import {
   deriveScheduledTaskRuntimeStatus,
   parseSchtasksQuery,
   readScheduledTaskCommand,
   resolveTaskScriptPath,
 } from "./schtasks.js";
+import { resetSchtasksBaseMocks, schtasksResponses } from "./test-helpers/schtasks-fixtures.js";
+
+beforeEach(() => {
+  resetSchtasksBaseMocks();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("schtasks runtime parsing", () => {
   it.each(["Ready", "Running"])("parses %s status", (status) => {
@@ -128,12 +138,12 @@ describe("resolveTaskScriptPath", () => {
     {
       name: "uses default path when OPENCLAW_PROFILE is unset",
       env: { USERPROFILE: "C:\\Users\\test" },
-      expected: path.join("C:\\Users\\test", ".openclaw", "gateway.cmd"),
+      expected: path.win32.join("C:\\Users\\test", ".openclaw", "gateway.cmd"),
     },
     {
       name: "uses profile-specific path when OPENCLAW_PROFILE is set to a custom value",
       env: { USERPROFILE: "C:\\Users\\test", OPENCLAW_PROFILE: "jbphoenix" },
-      expected: path.join("C:\\Users\\test", ".openclaw-jbphoenix", "gateway.cmd"),
+      expected: path.win32.join("C:\\Users\\test", ".openclaw-jbphoenix", "gateway.cmd"),
     },
     {
       name: "prefers OPENCLAW_STATE_DIR over profile-derived defaults",
@@ -142,7 +152,7 @@ describe("resolveTaskScriptPath", () => {
         OPENCLAW_PROFILE: "rescue",
         OPENCLAW_STATE_DIR: "C:\\State\\openclaw",
       },
-      expected: path.join("C:\\State\\openclaw", "gateway.cmd"),
+      expected: path.win32.join("C:\\State\\openclaw", "gateway.cmd"),
     },
     {
       name: "falls back to HOME when USERPROFILE is not set",
@@ -301,6 +311,200 @@ describe("readScheduledTaskCommand", () => {
         const result = await readScheduledTaskCommand(env);
         expect(result).toEqual({
           programArguments: ["node", "gateway.js", "--from-state-dir"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("falls back to the legacy OS-home script path when OPENCLAW_HOME moves after upgrade", async () => {
+    await withScheduledTaskScript(
+      {
+        env: (tmpDir) => ({
+          OPENCLAW_HOME: path.join(tmpDir, "openclaw-home"),
+        }),
+      },
+      async (env) => {
+        const legacyScriptPath = resolveTaskScriptPath({
+          ...env,
+          OPENCLAW_HOME: undefined,
+          OPENCLAW_STATE_DIR: undefined,
+          CLAWDBOT_STATE_DIR: undefined,
+        });
+        await fs.mkdir(path.dirname(legacyScriptPath), { recursive: true });
+        await fs.writeFile(
+          legacyScriptPath,
+          ["@echo off", "node gateway.js --from-legacy-os-home"].join("\r\n"),
+          "utf8",
+        );
+
+        const result = await readScheduledTaskCommand(env);
+
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--from-legacy-os-home"],
+          sourcePath: legacyScriptPath,
+        });
+      },
+    );
+  });
+
+  it("prefers the installed task script query over caller-derived OPENCLAW_HOME guesses", async () => {
+    await withScheduledTaskScript(
+      {
+        env: (tmpDir) => ({
+          OPENCLAW_HOME: path.join(tmpDir, "shell-home"),
+        }),
+      },
+      async (env) => {
+        const installedEnv = {
+          ...env,
+          OPENCLAW_HOME: path.join(env.USERPROFILE!, "installed-home"),
+        };
+        const installedScriptPath = resolveTaskScriptPath(installedEnv);
+        await fs.mkdir(path.dirname(installedScriptPath), { recursive: true });
+        await fs.writeFile(
+          installedScriptPath,
+          ["@echo off", "node gateway.js --from-installed-task"].join("\r\n"),
+          "utf8",
+        );
+
+        const wrongScriptPath = resolveTaskScriptPath(env);
+        await fs.mkdir(path.dirname(wrongScriptPath), { recursive: true });
+        await fs.writeFile(
+          wrongScriptPath,
+          ["@echo off", "node gateway.js --from-shell-home"].join("\r\n"),
+          "utf8",
+        );
+
+        schtasksResponses.push({
+          code: 0,
+          stdout: `TaskName: OpenClaw Gateway\r\nTask To Run: "${installedScriptPath}"\r\n`,
+          stderr: "",
+        });
+
+        const result = await readScheduledTaskCommand(env);
+
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--from-installed-task"],
+          sourcePath: installedScriptPath,
+        });
+      },
+    );
+  });
+
+  it("prefers the registered task action over a stale startup launcher backup", async () => {
+    await withScheduledTaskScript(
+      {
+        env: (tmpDir) => ({
+          APPDATA: path.join(tmpDir, "AppData", "Roaming"),
+          OPENCLAW_HOME: path.join(tmpDir, "shell-home"),
+        }),
+      },
+      async (env) => {
+        const installedEnv = {
+          ...env,
+          OPENCLAW_HOME: path.join(env.USERPROFILE!, "installed-home"),
+        };
+        const staleEnv = {
+          ...env,
+          OPENCLAW_HOME: path.join(env.USERPROFILE!, "stale-startup-home"),
+        };
+        const installedScriptPath = resolveTaskScriptPath(installedEnv);
+        const staleScriptPath = resolveTaskScriptPath(staleEnv);
+        const startupEntryPath = path.join(
+          env.APPDATA!,
+          "Microsoft",
+          "Windows",
+          "Start Menu",
+          "Programs",
+          "Startup",
+          "OpenClaw Gateway.cmd",
+        );
+
+        await fs.mkdir(path.dirname(installedScriptPath), { recursive: true });
+        await fs.writeFile(
+          installedScriptPath,
+          ["@echo off", "node gateway.js --from-installed-task"].join("\r\n"),
+          "utf8",
+        );
+        await fs.mkdir(path.dirname(staleScriptPath), { recursive: true });
+        await fs.writeFile(
+          staleScriptPath,
+          ["@echo off", "node gateway.js --from-stale-startup-backup"].join("\r\n"),
+          "utf8",
+        );
+        await fs.mkdir(path.dirname(startupEntryPath), { recursive: true });
+        await fs.writeFile(
+          startupEntryPath,
+          ["@echo off", `cmd.exe /d /c "${staleScriptPath}"`].join("\r\n"),
+          "utf8",
+        );
+
+        schtasksResponses.push({
+          code: 0,
+          stdout: `TaskName: OpenClaw Gateway\r\nTask To Run: "${installedScriptPath}"\r\n`,
+          stderr: "",
+        });
+
+        const result = await readScheduledTaskCommand(env);
+
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--from-installed-task"],
+          sourcePath: installedScriptPath,
+        });
+      },
+    );
+  });
+
+  it("prefers an explicit OPENCLAW_TASK_SCRIPT over a stale startup launcher when the query omits Task To Run", async () => {
+    await withScheduledTaskScript(
+      {
+        env: (tmpDir) => ({
+          APPDATA: path.join(tmpDir, "AppData", "Roaming"),
+          OPENCLAW_TASK_SCRIPT: path.join(tmpDir, "task-scripts", "gateway.cmd"),
+        }),
+        scriptLines: ["@echo off", "node gateway.js --from-explicit-task-script"],
+      },
+      async (env) => {
+        const staleEnv = {
+          ...env,
+          OPENCLAW_TASK_SCRIPT: undefined,
+          OPENCLAW_HOME: path.join(env.USERPROFILE!, "stale-startup-home"),
+        };
+        const staleScriptPath = resolveTaskScriptPath(staleEnv);
+        const startupEntryPath = path.join(
+          env.APPDATA!,
+          "Microsoft",
+          "Windows",
+          "Start Menu",
+          "Programs",
+          "Startup",
+          "OpenClaw Gateway.cmd",
+        );
+
+        await fs.mkdir(path.dirname(staleScriptPath), { recursive: true });
+        await fs.writeFile(
+          staleScriptPath,
+          ["@echo off", "node gateway.js --from-stale-startup-backup"].join("\r\n"),
+          "utf8",
+        );
+        await fs.mkdir(path.dirname(startupEntryPath), { recursive: true });
+        await fs.writeFile(
+          startupEntryPath,
+          ["@echo off", `cmd.exe /d /c "${staleScriptPath}"`].join("\r\n"),
+          "utf8",
+        );
+
+        schtasksResponses.push({
+          code: 0,
+          stdout: "TaskName: OpenClaw Gateway\r\nStatus: Ready\r\n",
+          stderr: "",
+        });
+
+        const result = await readScheduledTaskCommand(env);
+
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--from-explicit-task-script"],
           sourcePath: resolveTaskScriptPath(env),
         });
       },
