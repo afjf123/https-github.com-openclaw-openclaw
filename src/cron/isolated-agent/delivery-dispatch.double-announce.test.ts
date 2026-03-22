@@ -34,7 +34,12 @@ vi.mock("../../cli/outbound-send-deps.js", () => ({
   createOutboundSendDeps: vi.fn().mockReturnValue({}),
 }));
 
+vi.mock("../../gateway/call.js", () => ({
+  callGateway: vi.fn().mockResolvedValue({ ok: true }),
+}));
+
 vi.mock("../../logger.js", () => ({
+  logDebug: vi.fn(),
   logWarn: vi.fn(),
 }));
 
