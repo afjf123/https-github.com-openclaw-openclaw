@@ -389,7 +389,7 @@ describe("spawnAcpDirect", () => {
   });
 
   it("spawns Matrix thread-bound ACP sessions from top-level room targets", async () => {
-    replaceSpawnConfig({
+    hoisted.state.cfg = {
       ...hoisted.state.cfg,
       channels: {
         ...hoisted.state.cfg.channels,
@@ -400,17 +400,7 @@ describe("spawnAcpDirect", () => {
           },
         },
       },
-    });
-    registerSessionBindingAdapter({
-      channel: "matrix",
-      accountId: "default",
-      capabilities: createSessionBindingCapabilities(),
-      bind: async (input) => await hoisted.sessionBindingBindMock(input),
-      listBySession: (targetSessionKey) =>
-        hoisted.sessionBindingListBySessionMock(targetSessionKey),
-      resolveByConversation: (ref) => hoisted.sessionBindingResolveByConversationMock(ref),
-      unbind: async (input) => await hoisted.sessionBindingUnbindMock(input),
-    });
+    };
     hoisted.sessionBindingBindMock.mockImplementationOnce(
       async (input: {
         targetSessionKey: string;
@@ -463,9 +453,10 @@ describe("spawnAcpDirect", () => {
       .map((call: unknown[]) => call[0] as { method?: string; params?: Record<string, unknown> })
       .find((request) => request.method === "agent");
     expect(agentCall?.params?.channel).toBe("matrix");
-    expect(agentCall?.params?.to).toBe("room:!room:example");
+    expect(agentCall?.params?.to).toBe("channel:child-thread");
     expect(agentCall?.params?.threadId).toBe("child-thread");
   });
+
   it("does not inline delivery for fresh oneshot ACP runs", async () => {
     const result = await spawnAcpDirect(
       {

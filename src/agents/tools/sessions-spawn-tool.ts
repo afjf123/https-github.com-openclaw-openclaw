@@ -1,6 +1,6 @@
 import { Type } from "@sinclair/typebox";
 import type { GatewayMessageChannel } from "../../utils/message-channel.js";
-import { ACP_SPAWN_MODES, ACP_SPAWN_STREAM_TARGETS, spawnAcpDirect } from "../acp-spawn.js";
+import { ACP_SPAWN_MODES, ACP_SPAWN_STREAM_TARGETS } from "../acp-spawn.constants.js";
 import { optionalStringEnum } from "../schema/typebox.js";
 import type { SpawnedToolContext } from "../spawned-context.js";
 import { SUBAGENT_SPAWN_MODES, spawnSubagentDirect } from "../subagent-spawn.js";
@@ -142,6 +142,9 @@ export function createSessionsSpawnTool(
       }
 
       if (runtime === "acp") {
+        // Keep ACP runtime loading behind a dedicated boundary so tool schema
+        // construction does not eagerly pull in ACP spawn dependencies.
+        const { spawnAcpDirect } = await import("../acp-spawn.runtime.js");
         if (Array.isArray(attachments) && attachments.length > 0) {
           return jsonResult({
             status: "error",

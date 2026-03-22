@@ -6,6 +6,22 @@ function normalizeConversationId(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+function resolvePrefixedConversationId(
+  target: string,
+  prefixes: readonly string[],
+): string | undefined {
+  for (const prefix of prefixes) {
+    if (!target.startsWith(prefix)) {
+      continue;
+    }
+    const conversationId = normalizeConversationId(target.slice(prefix.length));
+    if (conversationId) {
+      return conversationId;
+    }
+  }
+  return undefined;
+}
+
 export function resolveConversationIdFromTargets(params: {
   threadId?: string | number;
   targets: Array<string | undefined | null>;
@@ -21,12 +37,9 @@ export function resolveConversationIdFromTargets(params: {
     if (!target) {
       continue;
     }
-    if (target.startsWith("channel:")) {
-      const channelId = normalizeConversationId(target.slice("channel:".length));
-      if (channelId) {
-        return channelId;
-      }
-      continue;
+    const prefixedConversationId = resolvePrefixedConversationId(target, ["channel:", "room:"]);
+    if (prefixedConversationId) {
+      return prefixedConversationId;
     }
     const mentionMatch = target.match(/^<#(\d+)>$/);
     if (mentionMatch?.[1]) {
