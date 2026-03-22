@@ -26,6 +26,7 @@ import {
 import {
   createOpenAIFastModeWrapper,
   createOpenAIResponsesContextManagementWrapper,
+  createOpenAIToolPayloadCompatibilityWrapper,
   createOpenAIServiceTierWrapper,
   resolveOpenAIFastMode,
   resolveOpenAIServiceTier,
@@ -294,6 +295,7 @@ export function applyExtraParamsToAgent(
     agent.streamFn,
     effectiveExtraParams,
   );
+  agent.streamFn = createOpenAIToolPayloadCompatibilityWrapper(agent.streamFn);
 
   const rawParallelToolCalls = resolveAliasedParamValue(
     [resolvedExtraParams, override],
