@@ -726,6 +726,11 @@ jobs:
         with:
           install-bun: "false"
 
+      - name: Prepare bundled runtime artifacts (macOS)
+        run: |
+          pnpm canvas:a2ui:bundle
+          node scripts/tsdown-build.mjs
+
       # --- Run all checks sequentially (fast gates first) ---
       - name: TS tests (macOS)
         env:
