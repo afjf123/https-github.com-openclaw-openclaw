@@ -97,6 +97,10 @@ enum HostEnvSecurityPolicy {
         "NPM_CONFIG_"
     ]
 
+    static let blockedOverridePrefixes: [String] = [
+
+    ]
+
     static let blockedPrefixes: [String] = [
         "DYLD_",
         "LD_",
