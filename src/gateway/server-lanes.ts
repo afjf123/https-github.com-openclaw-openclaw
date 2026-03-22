@@ -9,7 +9,7 @@ export function applyGatewayLaneConcurrency(cfg: ReturnType<typeof loadConfig>) 
   setCommandLaneConcurrency(CommandLane.Cron, cfg.cron?.maxConcurrentRuns ?? 1);
   setCommandLaneConcurrency(CommandLane.Main, resolveAgentMaxConcurrent(cfg));
   setCommandLaneConcurrency(CommandLane.Subagent, resolveSubagentMaxConcurrent(cfg));
-  
+
   // Nested lane is lazy-initialized on first use (sessions_send)
   // This avoids adding startup cost for agent-to-agent messaging
   registerLazyGatewayLanes(cfg);

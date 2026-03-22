@@ -5,7 +5,7 @@ import { CommandLane } from "../process/lanes.js";
 
 /**
  * Register lazy concurrency resolvers for lanes that should be initialized on-demand.
- * 
+ *
  * This avoids adding startup cost for lanes that may not be used immediately.
  * The resolvers will be called on first use of the lane.
  */
