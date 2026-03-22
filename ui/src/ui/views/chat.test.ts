@@ -4,11 +4,13 @@ import { render } from "lit";
 import { describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/index.ts";
 import { getSafeLocalStorage } from "../../local-storage.ts";
-import { renderChatSessionSelect } from "../app-render.helpers.ts";
+import { renderChatMobileToggle, renderChatSessionSelect } from "../app-render.helpers.ts";
 import type { AppViewState } from "../app-view-state.ts";
+import { loadSessions } from "../controllers/sessions.ts";
 import type { GatewayBrowserClient } from "../gateway.ts";
 import type { ModelCatalogEntry } from "../types.ts";
 import type { SessionsListResult } from "../types.ts";
+import type { ChatAttachment } from "../ui-types.ts";
 import { renderChat, type ChatProps } from "./chat.ts";
 import { renderOverview, type OverviewProps } from "./overview.ts";
 
@@ -27,11 +29,33 @@ function createChatHeaderState(
     model?: string | null;
     models?: ModelCatalogEntry[];
     omitSessionFromList?: boolean;
+    createResult?: { ok: boolean; key?: string };
+    createRequest?: (params: Record<string, unknown>) => Promise<{ ok: boolean; key?: string }>;
+    sessionsResult?: SessionsListResult;
+    sessionsListRequest?: () => Promise<SessionsListResult>;
   } = {},
 ): { state: AppViewState; request: ReturnType<typeof vi.fn> } {
   let currentModel = overrides.model ?? null;
   let currentModelProvider = currentModel ? "openai" : null;
   const omitSessionFromList = overrides.omitSessionFromList ?? false;
+  const createResult = overrides.createResult ?? { ok: true, key: "new-session" };
+  const sessionsResult = overrides.sessionsResult ?? {
+    ts: 0,
+    path: "",
+    count: omitSessionFromList ? 0 : 1,
+    defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
+    sessions: omitSessionFromList
+      ? []
+      : [
+          {
+            key: "main",
+            kind: "direct",
+            updatedAt: null,
+            modelProvider: currentModelProvider,
+            model: currentModel,
+          },
+        ],
+  };
   const catalog = overrides.models ?? [
     { id: "gpt-5", name: "GPT-5", provider: "openai" },
     { id: "gpt-5-mini", name: "GPT-5 Mini", provider: "openai" },
@@ -58,29 +82,27 @@ function createChatHeaderState(
             matchingProviders.length === 1 ? matchingProviders[0] : currentModelProvider;
         }
       }
+      const currentSession = sessionsResult.sessions.find((session) => session.key === "main");
+      if (currentSession) {
+        currentSession.model = currentModel;
+        currentSession.modelProvider = currentModelProvider;
+      }
       return { ok: true, key: "main" };
     }
     if (method === "chat.history") {
       return { messages: [], thinkingLevel: null };
     }
+    if (method === "sessions.create") {
+      if (overrides.createRequest) {
+        return overrides.createRequest(params);
+      }
+      return createResult;
+    }
     if (method === "sessions.list") {
-      return {
-        ts: 0,
-        path: "",
-        count: omitSessionFromList ? 0 : 1,
-        defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
-        sessions: omitSessionFromList
-          ? []
-          : [
-              {
-                key: "main",
-                kind: "direct",
-                updatedAt: null,
-                modelProvider: currentModelProvider,
-                model: currentModel,
-              },
-            ],
-      };
+      if (overrides.sessionsListRequest) {
+        return overrides.sessionsListRequest();
+      }
+      return sessionsResult;
     }
     if (method === "models.list") {
       return { models: catalog };
@@ -91,26 +113,12 @@ function createChatHeaderState(
     sessionKey: "main",
     connected: true,
     sessionsHideCron: true,
-    sessionsResult: {
-      ts: 0,
-      path: "",
-      count: omitSessionFromList ? 0 : 1,
-      defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
-      sessions: omitSessionFromList
-        ? []
-        : [
-            {
-              key: "main",
-              kind: "direct",
-              updatedAt: null,
-              modelProvider: currentModelProvider,
-              model: currentModel,
-            },
-          ],
-    },
+    sessionsLoading: false,
+    sessionsResult,
     chatModelOverrides: {},
     chatModelCatalog: catalog,
     chatModelsLoading: false,
+    newChatSessionPending: false,
     client: { request } as unknown as GatewayBrowserClient,
     settings: {
       gatewayUrl: "",
@@ -128,6 +136,7 @@ function createChatHeaderState(
       chatShowThinking: false,
     },
     chatMessage: "",
+    chatAttachments: [],
     chatStream: null,
     chatStreamStartedAt: null,
     chatRunId: null,
@@ -136,6 +145,7 @@ function createChatHeaderState(
     chatLoading: false,
     chatThinkingLevel: null,
     lastError: null,
+    sessionsError: null,
     chatAvatarUrl: null,
     basePath: "",
     hello: null,
@@ -155,6 +165,23 @@ function createChatHeaderState(
 
 function flushTasks() {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+async function withPromptStub(run: () => Promise<void>) {
+  vi.stubGlobal("prompt", vi.fn().mockReturnValue("Session label"));
+  try {
+    await run();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}
+
+function createAttachment(id: string): ChatAttachment {
+  return {
+    id,
+    dataUrl: `data:text/plain;base64,${id}`,
+    mimeType: "text/plain",
+  };
 }
 
 function createProps(overrides: Partial<ChatProps> = {}): ChatProps {
@@ -866,6 +893,326 @@ describe("chat view", () => {
     );
     expect(modelSelect).not.toBeNull();
     expect(modelSelect?.disabled).toBe(true);
+  });
+
+  it("disables the new chat button while a new session request is in flight", () => {
+    const { state } = createChatHeaderState();
+    state.newChatSessionPending = true;
+    const container = document.createElement("div");
+    render(renderChatSessionSelect(state), container);
+
+    const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+    expect(newChatButton).not.toBeNull();
+    expect(newChatButton?.disabled).toBe(true);
+  });
+
+  it("refreshes session options when create returns without a session key", async () => {
+    await withPromptStub(async () => {
+      const { state, request } = createChatHeaderState({ createResult: { ok: true } });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+
+      expect(state.lastError).toBe("Session was created but no session key was returned.");
+      expect(state.newChatSessionPending).toBe(false);
+      expect(request.mock.calls.map(([method]) => method)).toContain("sessions.list");
+    });
+  });
+
+  it("switches to the created session and clears pending state on success", async () => {
+    await withPromptStub(async () => {
+      const { state, request } = createChatHeaderState();
+      state.chatMessage = "Draft carried forward";
+      state.chatAttachments = [createAttachment("draft-1")];
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("new-session");
+      expect(state.settings.sessionKey).toBe("new-session");
+      expect(state.settings.lastActiveSessionKey).toBe("new-session");
+      expect(state.newChatSessionPending).toBe(false);
+      expect(state.chatMessage).toBe("Draft carried forward");
+      expect(state.chatAttachments).toEqual([createAttachment("draft-1")]);
+      expect(request).toHaveBeenCalledWith("sessions.create", {
+        agentId: "main",
+        label: "Session label",
+      });
+      expect(request).toHaveBeenCalledWith("chat.history", {
+        sessionKey: "new-session",
+        limit: 200,
+      });
+      expect(request.mock.calls.map(([method]) => method)).toContain("sessions.list");
+    });
+  });
+
+  it("does not auto-switch if the user types a draft while create is pending", async () => {
+    await withPromptStub(async () => {
+      let resolveCreate: ((value: { ok: boolean; key?: string }) => void) | undefined;
+      const createRequest = vi.fn(
+        async () =>
+          new Promise<{ ok: boolean; key?: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      );
+      const { state, request } = createChatHeaderState({ createRequest });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+      expect(state.newChatSessionPending).toBe(true);
+
+      state.chatMessage = "keep this draft";
+
+      resolveCreate?.({ ok: true, key: "new-session" });
+      await flushTasks();
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("main");
+      expect(state.chatMessage).toBe("keep this draft");
+      expect(state.newChatSessionPending).toBe(false);
+      expect(request).not.toHaveBeenCalledWith("chat.history", {
+        sessionKey: "new-session",
+        limit: 200,
+      });
+      expect(request.mock.calls.map(([method]) => method)).toContain("sessions.list");
+    });
+  });
+
+  it("does not auto-switch if attachments change while create is pending", async () => {
+    await withPromptStub(async () => {
+      let resolveCreate: ((value: { ok: boolean; key?: string }) => void) | undefined;
+      const createRequest = vi.fn(
+        async () =>
+          new Promise<{ ok: boolean; key?: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      );
+      const { state, request } = createChatHeaderState({ createRequest });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+      expect(state.newChatSessionPending).toBe(true);
+
+      state.chatAttachments = [
+        { id: "a2", mimeType: "image/png", dataUrl: "data:image/png;base64,BBB=" },
+      ];
+
+      resolveCreate?.({ ok: true, key: "new-session" });
+      await flushTasks();
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("main");
+      expect(state.chatAttachments).toEqual([
+        { id: "a2", mimeType: "image/png", dataUrl: "data:image/png;base64,BBB=" },
+      ]);
+      expect(state.newChatSessionPending).toBe(false);
+      expect(request).not.toHaveBeenCalledWith("chat.history", {
+        sessionKey: "new-session",
+        limit: 200,
+      });
+      expect(request.mock.calls.map(([method]) => method)).toContain("sessions.list");
+    });
+  });
+
+  it("does not auto-switch away from a newer session after a delayed create response", async () => {
+    await withPromptStub(async () => {
+      let resolveCreate: ((value: { ok: boolean; key?: string }) => void) | undefined;
+      const createRequest = vi.fn(
+        async () =>
+          new Promise<{ ok: boolean; key?: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      );
+      const { state, request } = createChatHeaderState({
+        sessionsResult: {
+          ts: 0,
+          path: "",
+          count: 2,
+          defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
+          sessions: [
+            { key: "main", kind: "direct", updatedAt: null },
+            { key: "other", kind: "direct", updatedAt: null },
+          ],
+        } satisfies SessionsListResult,
+        createRequest,
+      });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+      expect(state.newChatSessionPending).toBe(true);
+
+      const sessionSelect = container.querySelector<HTMLSelectElement>(
+        ".chat-controls__session select",
+      );
+      expect(sessionSelect).not.toBeNull();
+      sessionSelect!.value = "other";
+      sessionSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("other");
+
+      resolveCreate?.({ ok: true, key: "new-session" });
+      await flushTasks();
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("other");
+      expect(state.settings.sessionKey).toBe("other");
+      expect(state.settings.lastActiveSessionKey).toBe("other");
+      expect(state.newChatSessionPending).toBe(false);
+      expect(request).not.toHaveBeenCalledWith("chat.history", {
+        sessionKey: "new-session",
+        limit: 200,
+      });
+      expect(request.mock.calls.map(([method]) => method)).toContain("sessions.list");
+    });
+  });
+
+  it("retries the session refresh after create if a session list load is already in flight", async () => {
+    await withPromptStub(async () => {
+      const listResolvers: Array<(value: SessionsListResult) => void> = [];
+      const sessionsListRequest = vi.fn(
+        async () =>
+          new Promise<SessionsListResult>((resolve) => {
+            listResolvers.push(resolve);
+          }),
+      );
+      const { state, request } = createChatHeaderState({ sessionsListRequest });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const inFlightList = loadSessions(state as unknown as Parameters<typeof loadSessions>[0], {
+        activeMinutes: 0,
+        limit: 0,
+        includeGlobal: true,
+        includeUnknown: true,
+      });
+      await flushTasks();
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+
+      expect(request.mock.calls.filter(([method]) => method === "sessions.list")).toHaveLength(1);
+
+      listResolvers[0]?.({
+        ts: 0,
+        path: "",
+        count: 1,
+        defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
+        sessions: [{ key: "main", kind: "direct", updatedAt: null }],
+      });
+      await flushTasks();
+
+      expect(request.mock.calls.filter(([method]) => method === "sessions.list")).toHaveLength(2);
+
+      listResolvers[1]?.({
+        ts: 0,
+        path: "",
+        count: 2,
+        defaults: { modelProvider: "openai", model: "gpt-5", contextTokens: null },
+        sessions: [
+          { key: "main", kind: "direct", updatedAt: null },
+          { key: "new-session", kind: "direct", updatedAt: null },
+        ],
+      });
+      await inFlightList;
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("new-session");
+      expect(request.mock.calls.filter(([method]) => method === "sessions.list")).toHaveLength(2);
+    });
+  });
+
+  it("renders a new session action in mobile chat controls", () => {
+    const { state } = createChatHeaderState();
+    const container = document.createElement("div");
+    render(renderChatMobileToggle(state), container);
+
+    const newChatButton = container.querySelector<HTMLButtonElement>(
+      ".chat-controls-dropdown .chat-controls__new-chat",
+    );
+    expect(newChatButton).not.toBeNull();
+    expect(newChatButton?.disabled).toBe(false);
+  });
+
+  it("disables the mobile new session action while a run is active", () => {
+    const { state } = createChatHeaderState();
+    state.chatRunId = "run-123";
+    const container = document.createElement("div");
+    render(renderChatMobileToggle(state), container);
+
+    const newChatButton = container.querySelector<HTMLButtonElement>(
+      ".chat-controls-dropdown .chat-controls__new-chat",
+    );
+    expect(newChatButton).not.toBeNull();
+    expect(newChatButton?.disabled).toBe(true);
+  });
+
+  it("creates a new session from mobile chat controls", async () => {
+    await withPromptStub(async () => {
+      const { state, request } = createChatHeaderState();
+      const container = document.createElement("div");
+      render(renderChatMobileToggle(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(
+        ".chat-controls-dropdown .chat-controls__new-chat",
+      );
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+
+      expect(state.sessionKey).toBe("new-session");
+      expect(request).toHaveBeenCalledWith("sessions.create", {
+        agentId: "main",
+        label: "Session label",
+      });
+    });
+  });
+
+  it("sets lastError and clears pending state when sessions.create throws", async () => {
+    await withPromptStub(async () => {
+      const createRequest = vi.fn().mockRejectedValue(new Error("network failure"));
+      const { state } = createChatHeaderState({ createRequest });
+      const container = document.createElement("div");
+      render(renderChatSessionSelect(state), container);
+
+      const newChatButton = container.querySelector<HTMLButtonElement>(".chat-controls__new-chat");
+      expect(newChatButton).not.toBeNull();
+
+      newChatButton!.click();
+      await flushTasks();
+
+      expect(state.lastError).toContain("network failure");
+      expect(state.newChatSessionPending).toBe(false);
+    });
   });
 
   it("keeps the selected model visible when the active session is absent from sessions.list", async () => {

@@ -630,4 +630,62 @@ describe("loadChatHistory", () => {
     expect(state.chatLoading).toBe(false);
     expect(state.lastError).toBeNull();
   });
+
+  it("ignores stale history responses after the session changes", async () => {
+    let resolveMainHistory:
+      | ((value: { messages?: Array<unknown>; thinkingLevel?: string }) => void)
+      | undefined;
+    let resolveOtherHistory:
+      | ((value: { messages?: Array<unknown>; thinkingLevel?: string }) => void)
+      | undefined;
+    const request = vi.fn().mockImplementation(
+      (_method: string, params: { sessionKey: string }) =>
+        new Promise<{ messages?: Array<unknown>; thinkingLevel?: string }>((resolve) => {
+          if (params.sessionKey === "main") {
+            resolveMainHistory = resolve;
+          } else {
+            resolveOtherHistory = resolve;
+          }
+        }),
+    );
+    const state = createState({
+      connected: true,
+      client: { request } as unknown as ChatState["client"],
+      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "Current session" }] }],
+      chatThinkingLevel: "high",
+    });
+
+    const pending = loadChatHistory(state);
+
+    expect(request).toHaveBeenCalledWith("chat.history", {
+      sessionKey: "main",
+      limit: 200,
+    });
+
+    state.sessionKey = "other";
+    const nextHistory = loadChatHistory(state);
+    resolveMainHistory?.({
+      messages: [{ role: "assistant", content: [{ type: "text", text: "Stale response" }] }],
+      thinkingLevel: "low",
+    });
+    await pending;
+
+    expect(state.chatMessages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "Current session" }] },
+    ]);
+    expect(state.chatThinkingLevel).toBe("high");
+    expect(state.chatLoading).toBe(true);
+
+    resolveOtherHistory?.({
+      messages: [{ role: "assistant", content: [{ type: "text", text: "Fresh session" }] }],
+      thinkingLevel: "low",
+    });
+    await nextHistory;
+
+    expect(state.chatMessages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "Fresh session" }] },
+    ]);
+    expect(state.chatThinkingLevel).toBe("low");
+    expect(state.chatLoading).toBe(false);
+  });
 });

@@ -20,11 +20,60 @@ import { iconForTab, pathForTab, titleForTab, type Tab } from "./navigation.ts";
 import type { ThemeTransitionContext } from "./theme-transition.ts";
 import type { ThemeMode, ThemeName } from "./theme.ts";
 import type { ModelCatalogEntry, SessionsListResult } from "./types.ts";
+import type { ChatAttachment } from "./ui-types.ts";
 
 type SessionDefaultsSnapshot = {
   mainSessionKey?: string;
   mainKey?: string;
 };
+
+type ComposerSnapshot = {
+  message: string;
+  attachments: ChatAttachment[];
+};
+
+function cloneComposerSnapshot(state: AppViewState): ComposerSnapshot {
+  return {
+    message: state.chatMessage,
+    attachments: [...state.chatAttachments],
+  };
+}
+
+function areComposerSnapshotsEqual(state: AppViewState, snapshot: ComposerSnapshot): boolean {
+  if (state.chatMessage !== snapshot.message) {
+    return false;
+  }
+  if (state.chatAttachments.length !== snapshot.attachments.length) {
+    return false;
+  }
+  return state.chatAttachments.every((attachment, index) => {
+    const other = snapshot.attachments[index];
+    return (
+      other !== undefined &&
+      attachment.id === other.id &&
+      attachment.dataUrl === other.dataUrl &&
+      attachment.mimeType === other.mimeType
+    );
+  });
+}
+
+function canCreateNewChatSession(state: AppViewState): boolean {
+  return state.connected && !state.chatRunId && !state.newChatSessionPending;
+}
+
+function renderNewChatSessionButton(state: AppViewState) {
+  return html`
+    <button
+      class="chat-controls__new-chat"
+      title="New chat session"
+      aria-label="New chat session"
+      ?disabled=${!canCreateNewChatSession(state)}
+      @click=${() => createNewChatSession(state)}
+    >
+      ${icons.plus}
+    </button>
+  `;
+}
 
 function resolveSidebarChatSessionKey(state: AppViewState): string {
   const snapshot = state.hello?.snapshot as
@@ -167,6 +216,7 @@ export function renderChatSessionSelect(state: AppViewState) {
           )}
         </select>
       </label>
+      ${renderNewChatSessionButton(state)}
       ${modelSelect}
     </div>
   `;
@@ -408,29 +458,32 @@ export function renderChatMobileToggle(state: AppViewState) {
         e.stopPropagation();
       }}>
         <div class="chat-controls">
-          <label class="field chat-controls__session">
-            <select
-              .value=${state.sessionKey}
-              @change=${(e: Event) => {
-                const next = (e.target as HTMLSelectElement).value;
-                switchChatSession(state, next);
-              }}
-            >
-              ${sessionGroups.map(
-                (group) => html`
-                  <optgroup label=${group.label}>
-                    ${group.options.map(
-                      (opt) => html`
-                        <option value=${opt.key} title=${opt.title}>
-                          ${opt.label}
-                        </option>
-                      `,
-                    )}
-                  </optgroup>
-                `,
-              )}
-            </select>
-          </label>
+          <div class="chat-controls__session-row">
+            <label class="field chat-controls__session">
+              <select
+                .value=${state.sessionKey}
+                @change=${(e: Event) => {
+                  const next = (e.target as HTMLSelectElement).value;
+                  switchChatSession(state, next);
+                }}
+              >
+                ${sessionGroups.map(
+                  (group) => html`
+                    <optgroup label=${group.label}>
+                      ${group.options.map(
+                        (opt) => html`
+                          <option value=${opt.key} title=${opt.title}>
+                            ${opt.label}
+                          </option>
+                        `,
+                      )}
+                    </optgroup>
+                  `,
+                )}
+              </select>
+            </label>
+            ${renderNewChatSessionButton(state)}
+          </div>
           <div class="chat-controls__thinking">
             <button
               class="btn btn--sm btn--icon ${showThinking ? "active" : ""}"
@@ -510,6 +563,53 @@ export function switchChatSession(state: AppViewState, nextSessionKey: string) {
   );
   void loadChatHistory(state as unknown as ChatState);
   void refreshSessionOptions(state);
+}
+
+async function createNewChatSession(state: AppViewState) {
+  const client = (state as unknown as OpenClawApp).client;
+  if (!client || !state.connected) {
+    return;
+  }
+  // Prevent concurrent invocations while the RPC is in-flight
+  if (state.newChatSessionPending) {
+    return;
+  }
+  // window.prompt returns null when cancelled — treat as explicit cancel, not an error
+  const raw = window.prompt("Session name (optional):");
+  if (raw === null) {
+    return;
+  }
+  const label = raw.trim() || undefined;
+  // Resolve the current agent ID from the active session key
+  const parsed = parseAgentSessionKey(state.sessionKey);
+  const agentId = parsed?.agentId ?? state.agentsList?.defaultId ?? "main";
+  const originSessionKey = state.sessionKey;
+  const composerSnapshot = cloneComposerSnapshot(state);
+  state.newChatSessionPending = true;
+  state.lastError = null;
+  try {
+    const result = await client.request<{ ok: boolean; key: string }>("sessions.create", {
+      agentId,
+      ...(label ? { label } : {}),
+    });
+    if (result?.key) {
+      const composerUnchanged = areComposerSnapshotsEqual(state, composerSnapshot);
+      if (state.sessionKey === originSessionKey && composerUnchanged) {
+        switchChatSession(state, result.key);
+        state.chatMessage = composerSnapshot.message;
+        state.chatAttachments = composerSnapshot.attachments;
+      } else {
+        void refreshSessionOptions(state);
+      }
+    } else {
+      state.lastError = "Session was created but no session key was returned.";
+      void refreshSessionOptions(state);
+    }
+  } catch (err) {
+    state.lastError = String(err);
+  } finally {
+    state.newChatSessionPending = false;
+  }
 }
 
 async function refreshSessionOptions(state: AppViewState) {
