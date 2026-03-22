@@ -3,6 +3,7 @@ import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-pay
 import { parseReplyDirectives } from "../auto-reply/reply/reply-directives.js";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { createInlineCodeState } from "../markdown/code-spans.js";
 import {
   isMessagingToolDuplicateNormalized,
@@ -171,7 +172,21 @@ export function handleMessageUpdate(
 
   if (evtType === "thinking_start" || evtType === "thinking_delta" || evtType === "thinking_end") {
     if (evtType === "thinking_start" || evtType === "thinking_delta") {
-      ctx.state.reasoningStreamOpen = true;
+      if (!ctx.state.reasoningStreamOpen) {
+        ctx.state.reasoningStreamOpen = true;
+        ctx.state.thinkingStartedAt = Date.now();
+        // Emit thinking_start hook on first thinking event
+        const hookRunner = ctx.hookRunner ?? getGlobalHookRunner();
+        if (hookRunner?.hasHooks("thinking_start")) {
+          void hookRunner.runThinkingStart(
+            { runId: ctx.params.runId },
+            {
+              agentId: ctx.params.agentId,
+              sessionKey: ctx.params.sessionKey,
+            },
+          );
+        }
+      }
     }
     const thinkingDelta = typeof assistantRecord?.delta === "string" ? assistantRecord.delta : "";
     const thinkingContent =
@@ -191,10 +206,40 @@ export function handleMessageUpdate(
       ctx.emitReasoningStream(partialThinking || thinkingContent || thinkingDelta);
     }
     if (evtType === "thinking_end") {
+      // Ensure plugins always get a matching thinking_start before thinking_end
       if (!ctx.state.reasoningStreamOpen) {
         ctx.state.reasoningStreamOpen = true;
+        ctx.state.thinkingStartedAt = Date.now();
+        const hookRunner = ctx.hookRunner ?? getGlobalHookRunner();
+        if (hookRunner?.hasHooks("thinking_start")) {
+          void hookRunner.runThinkingStart(
+            { runId: ctx.params.runId },
+            {
+              agentId: ctx.params.agentId,
+              sessionKey: ctx.params.sessionKey,
+            },
+          );
+        }
       }
       emitReasoningEnd(ctx);
+      // Emit thinking_end hook
+      const hookRunner = ctx.hookRunner ?? getGlobalHookRunner();
+      if (hookRunner?.hasHooks("thinking_end")) {
+        const fullThinking = extractAssistantThinking(msg);
+        void hookRunner.runThinkingEnd(
+          {
+            runId: ctx.params.runId,
+            text: fullThinking || thinkingContent || undefined,
+            durationMs: ctx.state.thinkingStartedAt
+              ? Date.now() - ctx.state.thinkingStartedAt
+              : undefined,
+          },
+          {
+            agentId: ctx.params.agentId,
+            sessionKey: ctx.params.sessionKey,
+          },
+        );
+      }
     }
     return;
   }
@@ -256,16 +301,65 @@ export function handleMessageUpdate(
       inlineCode: createInlineCodeState(),
     })
     .trim();
-  if (next) {
-    const wasThinking = ctx.state.partialBlockState.thinking;
-    const visibleDelta = chunk ? ctx.stripBlockTags(chunk, ctx.state.partialBlockState) : "";
-    if (!wasThinking && ctx.state.partialBlockState.thinking) {
+
+  // Track <think> tag transitions independently of visible text.
+  // stripBlockTags updates partialBlockState as a side effect, so we must
+  // call it even when `next` is empty (pure-thinking chunks).
+  const wasThinking = ctx.state.partialBlockState.thinking;
+  const visibleDelta = chunk ? ctx.stripBlockTags(chunk, ctx.state.partialBlockState) : "";
+
+  // Handle single-chunk transitions: if the chunk contained both <think> and </think>,
+  // partialBlockState.thinking ends as false. Detect this by checking whether
+  // stripBlockTags consumed any thinking content even though final state is not-thinking.
+  const nowThinking = ctx.state.partialBlockState.thinking;
+  const enteredThinking = !wasThinking && nowThinking;
+  const exitedThinking = wasThinking && !nowThinking;
+  // Single-chunk: was not thinking, is not thinking, but chunk contained <think>...</think>
+  const singleChunkThinking =
+    !wasThinking && !nowThinking && chunk != null && /^[\s\S]*<think>[\s\S]+<\/think>/i.test(chunk);
+
+  if (enteredThinking || singleChunkThinking) {
+    // Only fire tagged thinking_start if native thinking hasn't already opened it
+    if (!ctx.state.reasoningStreamOpen) {
       ctx.state.reasoningStreamOpen = true;
+      ctx.state.thinkingStartedAt = Date.now();
+      // Fire thinking_start hook for <think> tag flows
+      const hookRunner = ctx.hookRunner ?? getGlobalHookRunner();
+      if (hookRunner?.hasHooks("thinking_start")) {
+        void hookRunner.runThinkingStart(
+          { runId: ctx.params.runId },
+          {
+            agentId: ctx.params.agentId,
+            sessionKey: ctx.params.sessionKey,
+          },
+        );
+      }
     }
-    // Detect when thinking block ends (</think> tag processed)
-    if (wasThinking && !ctx.state.partialBlockState.thinking) {
-      emitReasoningEnd(ctx);
+  }
+  // Detect when thinking block ends (</think> tag processed)
+  if (exitedThinking || singleChunkThinking) {
+    emitReasoningEnd(ctx);
+    // Fire thinking_end hook for <think> tag flows
+    const hookRunner = ctx.hookRunner ?? getGlobalHookRunner();
+    if (hookRunner?.hasHooks("thinking_end")) {
+      const fullThinking = extractThinkingFromTaggedText(ctx.state.deltaBuffer);
+      void hookRunner.runThinkingEnd(
+        {
+          runId: ctx.params.runId,
+          text: fullThinking || undefined,
+          durationMs: ctx.state.thinkingStartedAt
+            ? Date.now() - ctx.state.thinkingStartedAt
+            : undefined,
+        },
+        {
+          agentId: ctx.params.agentId,
+          sessionKey: ctx.params.sessionKey,
+        },
+      );
     }
+  }
+
+  if (next) {
     const parsedDelta = visibleDelta ? ctx.consumePartialReplyDirectives(visibleDelta) : null;
     const parsedFull = parseReplyDirectives(stripTrailingDirective(next));
     const cleanedText = parsedFull.text;
