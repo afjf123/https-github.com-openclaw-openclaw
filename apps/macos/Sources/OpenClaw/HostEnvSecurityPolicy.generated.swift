@@ -12,6 +12,7 @@ enum HostEnvSecurityPolicy {
         "PYTHONPATH",
         "PYTHONSTARTUP",
         "PYTHONWARNINGS",
+        "PYTHONBREAKPOINT",
         "PERL5LIB",
         "PERL5OPT",
         "PERL_MB_OPT",
@@ -20,6 +21,7 @@ enum HostEnvSecurityPolicy {
         "BASH_ENV",
         "ENV",
         "GIT_EXTERNAL_DIFF",
+        "GIT_EXEC_PATH",
         "GIT_SSH_COMMAND",
         "SHELL",
         "SHELLOPTS",
@@ -95,10 +97,9 @@ enum HostEnvSecurityPolicy {
     static let blockedOverridePrefixes: [String] = [
         "GIT_CONFIG_",
         "NPM_CONFIG_"
-    ]
-
-    static let blockedOverridePrefixes: [String] = [
-
+    ] = [
+        "GIT_CONFIG_",
+        "NPM_CONFIG_"
     ]
 
     static let blockedPrefixes: [String] = [
