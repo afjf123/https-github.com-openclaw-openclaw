@@ -65,6 +65,7 @@ Docs: https://docs.openclaw.ai
 - Control UI/usage: improve usage overview styling, localization, and responsive chat/context-notice presentation, including safer theme color handling and unclipped usage-header menus. (#51951) Thanks @BunsDev.
 - Agents: add per-agent thinking/reasoning/fast defaults and auto-revert disallowed model overrides to the agent's default selection. Thanks @xuanmingguo and @vincentkoc.
 - Control UI/usage: drop the empty session-detail placeholder card so the usage view stays single-column until a real session detail panel is selected. (#52013) Thanks @BunsDev.
+- Plugins/hooks: add `before_message_process` hook that fires after message routing but before the AI agent runs; plugins can return `{ handled: true }` to intercept the message and skip AI processing (first-claim-wins across registered plugins).
 
 ### Fixes
 
