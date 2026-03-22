@@ -58,8 +58,23 @@ const representativeRuntimeSmokeSubpaths = [
   "webhook-ingress",
 ] as const;
 
-const importResolvedPluginSdkSubpath = async (specifier: string) =>
-  import(pathToFileURL(requireFromHere.resolve(specifier)).href);
+const importResolvedPluginSdkSubpath = async (specifier: string) => {
+  try {
+    return await import(pathToFileURL(requireFromHere.resolve(specifier)).href);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error as { code?: string }).code === "MODULE_NOT_FOUND" &&
+      specifier.startsWith("openclaw/plugin-sdk/")
+    ) {
+      const subpath = specifier.slice("openclaw/plugin-sdk/".length);
+      const sourcePath = resolve(ROOT_DIR, "plugin-sdk", `${subpath}.ts`);
+      return import(pathToFileURL(sourcePath).href);
+    }
+    throw error;
+  }
+};
 
 function readPluginSdkSource(subpath: string): string {
   const file = resolve(PLUGIN_SDK_DIR, `${subpath}.ts`);
