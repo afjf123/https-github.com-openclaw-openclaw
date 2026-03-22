@@ -83,6 +83,7 @@ type DispatchCronDeliveryParams = {
   deps: CliDeps;
   job: CronJob;
   agentId: string;
+  sessionKey: string;
   agentSessionKey: string;
   runSessionId: string;
   runStartedAt: number;
@@ -504,7 +505,7 @@ export async function dispatchCronDelivery(
         await injectCronDeliveryAwareness({
           cfg: params.cfg,
           agentId: params.agentId,
-          sessionKey: params.job.sessionKey,
+          sessionKey: params.sessionKey,
           message: outputText?.trim() ? outputText : synthesizedText,
           runSessionId: params.runSessionId,
           signal: params.abortSignal,

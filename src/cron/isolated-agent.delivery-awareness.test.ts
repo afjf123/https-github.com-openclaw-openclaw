@@ -11,13 +11,19 @@ import {
 } from "./isolated-agent.test-harness.js";
 import { setupIsolatedAgentTurnMocks } from "./isolated-agent.test-setup.js";
 
-async function runAnnounceTurn(params: { home: string; storePath: string; sessionKey?: string }) {
+async function runAnnounceTurn(params: {
+  home: string;
+  storePath: string;
+  jobSessionKey?: string;
+  runtimeSessionKey?: string;
+  deliveryContract?: "cron-owned" | "shared";
+}) {
   return await runCronIsolatedAgentTurn({
     cfg: makeCfg(params.home, params.storePath),
     deps: createCliDeps(),
     job: {
       ...makeJob({ kind: "agentTurn", message: "do it" }),
-      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+      ...(params.jobSessionKey ? { sessionKey: params.jobSessionKey } : {}),
       delivery: {
         mode: "announce",
         channel: "telegram",
@@ -25,8 +31,9 @@ async function runAnnounceTurn(params: { home: string; storePath: string; sessio
       },
     },
     message: "do it",
-    sessionKey: "cron:job-1",
+    sessionKey: params.runtimeSessionKey ?? params.jobSessionKey ?? "cron:job-1",
     lane: "cron",
+    deliveryContract: params.deliveryContract,
   });
 }
 
@@ -89,7 +96,7 @@ describe("runCronIsolatedAgentTurn cron delivery awareness", () => {
       await runAnnounceTurn({
         home,
         storePath,
-        sessionKey: "agent:main:main:thread:42",
+        jobSessionKey: "agent:main:main:thread:42",
       });
 
       expect(vi.mocked(callGateway).mock.calls).toContainEqual([
@@ -98,6 +105,45 @@ describe("runCronIsolatedAgentTurn cron delivery awareness", () => {
           params: expect.objectContaining({
             sessionKey: "agent:main:main:thread:42",
             message: "thread digest",
+          }),
+        }),
+      ]);
+    });
+  });
+
+  it("uses the runtime session key when the job does not carry one", async () => {
+    await withTempCronHome(async (home) => {
+      const storePath = await writeSessionStoreEntries(home, {
+        "agent:main:main": {
+          sessionId: "main-session",
+          updatedAt: Date.now(),
+          lastProvider: "telegram",
+          lastTo: "123",
+          lastChannel: "telegram",
+        },
+        "agent:main:slack:channel:c123": {
+          sessionId: "slack-channel-session",
+          updatedAt: Date.now(),
+          lastProvider: "telegram",
+          lastTo: "123",
+          lastChannel: "telegram",
+        },
+      });
+      mockAgentPayloads([{ text: "hook delivery digest" }]);
+
+      await runAnnounceTurn({
+        home,
+        storePath,
+        runtimeSessionKey: "agent:main:slack:channel:c123",
+        deliveryContract: "shared",
+      });
+
+      expect(vi.mocked(callGateway).mock.calls).toContainEqual([
+        expect.objectContaining({
+          method: "chat.inject",
+          params: expect.objectContaining({
+            sessionKey: "agent:main:slack:channel:c123",
+            message: "hook delivery digest",
           }),
         }),
       ]);

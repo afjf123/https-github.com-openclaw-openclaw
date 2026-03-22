@@ -105,6 +105,7 @@ function makeBaseParams(overrides: {
       payload: { kind: "agentTurn", message: "hello" },
     } as never,
     agentId: "main",
+    sessionKey: "agent:main:main",
     agentSessionKey: "agent:main",
     runSessionId: overrides.runSessionId ?? "run-123",
     runStartedAt: Date.now(),

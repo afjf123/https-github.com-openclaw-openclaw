@@ -119,6 +119,7 @@ async function resolveCronDeliveryContext(params: {
   cfg: OpenClawConfig;
   job: CronJob;
   agentId: string;
+  sessionKey: string;
   deliveryContract: IsolatedDeliveryContract;
 }) {
   const deliveryPlan = resolveCronDeliveryPlan(params.job);
@@ -147,7 +148,7 @@ async function resolveCronDeliveryContext(params: {
     channel: deliveryPlan.channel ?? "last",
     to: deliveryPlan.to,
     accountId: deliveryPlan.accountId,
-    sessionKey: params.job.sessionKey,
+    sessionKey: params.sessionKey,
   });
   return {
     deliveryPlan,
@@ -332,6 +333,7 @@ export async function runCronIsolatedAgentTurn(params: {
     cfg: cfgWithAgentDefaults,
     job: params.job,
     agentId,
+    sessionKey: baseSessionKey,
     deliveryContract,
   });
 
@@ -758,6 +760,7 @@ export async function runCronIsolatedAgentTurn(params: {
     deps: params.deps,
     job: params.job,
     agentId,
+    sessionKey: baseSessionKey,
     agentSessionKey,
     runSessionId,
     runStartedAt,
