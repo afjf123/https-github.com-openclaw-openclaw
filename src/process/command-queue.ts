@@ -1,6 +1,6 @@
 import { diagnosticLogger as diag, logLaneDequeue, logLaneEnqueue } from "../logging/diagnostic.js";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { CommandLane } from "./lanes.js";
+
 /**
  * Dedicated error type thrown when a queued command is rejected because
  * its lane was cleared.  Callers that fire-and-forget enqueued tasks can
@@ -23,6 +23,9 @@ export class GatewayDrainingError extends Error {
     this.name = "GatewayDrainingError";
   }
 }
+
+// Set while gateway is draining for restart; new enqueues are rejected.
+let gatewayDraining = false;
 
 // Minimal in-process queue to serialize command executions.
 // Default lane ("main") preserves the existing behavior. Additional lanes allow
@@ -47,20 +50,18 @@ type LaneState = {
   generation: number;
 };
 
-/**
- * Keep queue runtime state on globalThis so every bundled entry/chunk shares
- * the same lanes, counters, and draining flag in production builds.
- */
-const COMMAND_QUEUE_STATE_KEY = Symbol.for("openclaw.commandQueueState");
+const lanes = new Map<string, LaneState>();
+let nextTaskId = 1;
 
-const queueState = resolveGlobalSingleton(COMMAND_QUEUE_STATE_KEY, () => ({
-  gatewayDraining: false,
-  lanes: new Map<string, LaneState>(),
-  nextTaskId: 1,
-}));
+/**
+ * Lazy concurrency resolver for lanes that need dynamic initialization.
+ * Called on first use if the lane hasn't been explicitly configured.
+ */
+type LazyConcurrencyResolver = () => Promise<number>;
+const lazyResolvers = new Map<string, LazyConcurrencyResolver>();
 
 function getLaneState(lane: string): LaneState {
-  const existing = queueState.lanes.get(lane);
+  const existing = lanes.get(lane);
   if (existing) {
     return existing;
   }
@@ -72,8 +73,49 @@ function getLaneState(lane: string): LaneState {
     draining: false,
     generation: 0,
   };
-  queueState.lanes.set(lane, created);
+  lanes.set(lane, created);
   return created;
+}
+
+/**
+ * Register a lazy concurrency resolver for a lane.
+ * The resolver will be called on first use of the lane if it hasn't been
+ * explicitly configured via setCommandLaneConcurrency().
+ *
+ * This allows lanes to be initialized on-demand without adding startup cost.
+ */
+export function registerLazyLaneConcurrency(lane: string, resolver: LazyConcurrencyResolver): void {
+  lazyResolvers.set(lane, resolver);
+}
+
+/**
+ * Ensure a lane's concurrency is initialized.
+ * If the lane was explicitly configured (maxConcurrent != 1), this is a no-op.
+ * If a lazy resolver is registered, it will be called and the result applied.
+ */
+async function ensureLaneConcurrency(lane: string): Promise<void> {
+  const state = getLaneState(lane);
+
+  // If already configured (not default), skip
+  if (state.maxConcurrent !== 1) {
+    return;
+  }
+
+  // Check if we have a lazy resolver
+  const resolver = lazyResolvers.get(lane);
+  if (!resolver) {
+    return;
+  }
+
+  // Resolve and apply concurrency
+  try {
+    const maxConcurrent = await resolver();
+    state.maxConcurrent = Math.max(1, maxConcurrent);
+    diag.debug(`Lazy-initialized lane "${lane}" with maxConcurrent: ${state.maxConcurrent}`);
+  } catch (err) {
+    diag.warn(`Failed to lazy-initialize lane "${lane}": ${String(err)}`);
+    // Keep default maxConcurrent: 1 on failure
+  }
 }
 
 function completeTask(state: LaneState, taskId: number, taskGeneration: number): boolean {
@@ -98,64 +140,39 @@ function drainLane(lane: string) {
 
   const pump = () => {
     try {
-      while (state.activeTaskIds.size < state.maxConcurrent && state.queue.length > 0) {
-        const entry = state.queue.shift() as QueueEntry;
-        const waitedMs = Date.now() - entry.enqueuedAt;
-        if (waitedMs >= entry.warnAfterMs) {
-          try {
-            entry.onWait?.(waitedMs, state.queue.length);
-          } catch (err) {
-            diag.error(`lane onWait callback failed: lane=${lane} error="${String(err)}"`);
-          }
-          diag.warn(
-            `lane wait exceeded: lane=${lane} waitedMs=${waitedMs} queueAhead=${state.queue.length}`,
-          );
-        }
-        logLaneDequeue(lane, waitedMs, state.queue.length);
-        const taskId = queueState.nextTaskId++;
-        const taskGeneration = state.generation;
-        state.activeTaskIds.add(taskId);
-        void (async () => {
-          const startTime = Date.now();
-          try {
-            const result = await entry.task();
-            const completedCurrentGeneration = completeTask(state, taskId, taskGeneration);
-            if (completedCurrentGeneration) {
-              diag.debug(
-                `lane task done: lane=${lane} durationMs=${Date.now() - startTime} active=${state.activeTaskIds.size} queued=${state.queue.length}`,
-              );
-              pump();
-            }
-            entry.resolve(result);
-          } catch (err) {
-            const completedCurrentGeneration = completeTask(state, taskId, taskGeneration);
-            const isProbeLane = lane.startsWith("auth-probe:") || lane.startsWith("session:probe-");
-            if (!isProbeLane) {
-              diag.error(
-                `lane task error: lane=${lane} durationMs=${Date.now() - startTime} error="${String(err)}"`,
-              );
-            }
-            if (completedCurrentGeneration) {
-              pump();
-            }
-            entry.reject(err);
-          }
-        })();
+      if (state.activeTaskIds.size >= state.maxConcurrent) {
+        return;
       }
-    } finally {
-      state.draining = false;
+      const entry = state.queue.shift();
+      if (!entry) {
+        if (state.activeTaskIds.size === 0) {
+          state.draining = false;
+        }
+        return;
+      }
+      const taskId = nextTaskId++;
+      const taskGeneration = state.generation;
+      state.activeTaskIds.add(taskId);
+      void entry
+        .task()
+        .then(
+          (value) => {
+            entry.resolve(value);
+          },
+          (reason) => {
+            entry.reject(reason);
+          },
+        )
+        .finally(() => {
+          completeTask(state, taskId, taskGeneration);
+          pump();
+        });
+      pump();
+    } catch (err) {
+      diag.error(`drainLane pump error: lane=${lane} err=${String(err)}`);
     }
   };
-
   pump();
-}
-
-/**
- * Mark gateway as draining for restart so new enqueues fail fast with
- * `GatewayDrainingError` instead of being silently killed on shutdown.
- */
-export function markGatewayDraining(): void {
-  queueState.gatewayDraining = true;
 }
 
 export function setCommandLaneConcurrency(lane: string, maxConcurrent: number) {
@@ -165,7 +182,7 @@ export function setCommandLaneConcurrency(lane: string, maxConcurrent: number) {
   drainLane(cleaned);
 }
 
-export function enqueueCommandInLane<T>(
+export async function enqueueCommandInLane<T>(
   lane: string,
   task: () => Promise<T>,
   opts?: {
@@ -173,10 +190,14 @@ export function enqueueCommandInLane<T>(
     onWait?: (waitMs: number, queuedAhead: number) => void;
   },
 ): Promise<T> {
-  if (queueState.gatewayDraining) {
+  if (gatewayDraining) {
     return Promise.reject(new GatewayDrainingError());
   }
   const cleaned = lane.trim() || CommandLane.Main;
+
+  // Ensure lane concurrency is initialized (supports lazy loading)
+  await ensureLaneConcurrency(cleaned);
+
   const warnAfterMs = opts?.warnAfterMs ?? 2_000;
   const state = getLaneState(cleaned);
   return new Promise<T>((resolve, reject) => {
@@ -205,7 +226,7 @@ export function enqueueCommand<T>(
 
 export function getQueueSize(lane: string = CommandLane.Main) {
   const resolved = lane.trim() || CommandLane.Main;
-  const state = queueState.lanes.get(resolved);
+  const state = lanes.get(resolved);
   if (!state) {
     return 0;
   }
@@ -214,7 +235,7 @@ export function getQueueSize(lane: string = CommandLane.Main) {
 
 export function getTotalQueueSize() {
   let total = 0;
-  for (const s of queueState.lanes.values()) {
+  for (const s of lanes.values()) {
     total += s.queue.length + s.activeTaskIds.size;
   }
   return total;
@@ -222,7 +243,7 @@ export function getTotalQueueSize() {
 
 export function clearCommandLane(lane: string = CommandLane.Main) {
   const cleaned = lane.trim() || CommandLane.Main;
-  const state = queueState.lanes.get(cleaned);
+  const state = lanes.get(cleaned);
   if (!state) {
     return 0;
   }
@@ -249,9 +270,9 @@ export function clearCommandLane(lane: string = CommandLane.Main) {
  * `enqueueCommandInLane()` call (which may never come).
  */
 export function resetAllLanes(): void {
-  queueState.gatewayDraining = false;
+  gatewayDraining = false;
   const lanesToDrain: string[] = [];
-  for (const state of queueState.lanes.values()) {
+  for (const state of lanes.values()) {
     state.generation += 1;
     state.activeTaskIds.clear();
     state.draining = false;
@@ -259,73 +280,15 @@ export function resetAllLanes(): void {
       lanesToDrain.push(state.lane);
     }
   }
-  // Drain after the full reset pass so all lanes are in a clean state first.
   for (const lane of lanesToDrain) {
     drainLane(lane);
   }
 }
 
-/**
- * Returns the total number of actively executing tasks across all lanes
- * (excludes queued-but-not-started entries).
- */
-export function getActiveTaskCount(): number {
-  let total = 0;
-  for (const s of queueState.lanes.values()) {
-    total += s.activeTaskIds.size;
-  }
-  return total;
+export function setGatewayDraining(draining: boolean): void {
+  gatewayDraining = draining;
 }
 
-/**
- * Wait for all currently active tasks across all lanes to finish.
- * Polls at a short interval; resolves when no tasks are active or
- * when `timeoutMs` elapses (whichever comes first).
- *
- * New tasks enqueued after this call are ignored — only tasks that are
- * already executing are waited on.
- */
-export function waitForActiveTasks(timeoutMs: number): Promise<{ drained: boolean }> {
-  // Keep shutdown/drain checks responsive without busy looping.
-  const POLL_INTERVAL_MS = 50;
-  const deadline = Date.now() + timeoutMs;
-  const activeAtStart = new Set<number>();
-  for (const state of queueState.lanes.values()) {
-    for (const taskId of state.activeTaskIds) {
-      activeAtStart.add(taskId);
-    }
-  }
-
-  return new Promise((resolve) => {
-    const check = () => {
-      if (activeAtStart.size === 0) {
-        resolve({ drained: true });
-        return;
-      }
-
-      let hasPending = false;
-      for (const state of queueState.lanes.values()) {
-        for (const taskId of state.activeTaskIds) {
-          if (activeAtStart.has(taskId)) {
-            hasPending = true;
-            break;
-          }
-        }
-        if (hasPending) {
-          break;
-        }
-      }
-
-      if (!hasPending) {
-        resolve({ drained: true });
-        return;
-      }
-      if (Date.now() >= deadline) {
-        resolve({ drained: false });
-        return;
-      }
-      setTimeout(check, POLL_INTERVAL_MS);
-    };
-    check();
-  });
+export function isGatewayDraining(): boolean {
+  return gatewayDraining;
 }
