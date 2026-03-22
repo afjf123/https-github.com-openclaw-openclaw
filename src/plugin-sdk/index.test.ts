@@ -2,6 +2,13 @@ import { describe, expect, it } from "vitest";
 import * as sdk from "./index.js";
 
 describe("plugin-sdk exports", () => {
+  it("exposes native command listing helpers for plugins", () => {
+    expect(typeof sdk.listNativeCommandSpecs).toBe("function");
+    expect(typeof sdk.listNativeCommandSpecsForConfig).toBe("function");
+    expect(typeof sdk.listSkillCommandsForAgents).toBe("function");
+    expect(typeof sdk.getPluginCommandSpecs).toBe("function");
+  });
+
   it("does not expose runtime modules", () => {
     const forbidden = [
       "chunkMarkdownText",
