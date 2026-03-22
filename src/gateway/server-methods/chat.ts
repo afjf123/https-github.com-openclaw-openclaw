@@ -1703,6 +1703,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       sessionKey: string;
       message: string;
       label?: string;
+      idempotencyKey?: string;
     };
 
     // Load session to find transcript file
@@ -1717,12 +1718,18 @@ export const chatHandlers: GatewayRequestHandlers = {
     const appended = appendAssistantTranscriptMessage({
       message: p.message,
       label: p.label,
+      idempotencyKey: p.idempotencyKey,
       sessionId,
       storePath,
       sessionFile: entry?.sessionFile,
       agentId: resolveSessionAgentId({ sessionKey: rawSessionKey, config: cfg }),
       createIfMissing: true,
     });
+    if (appended.ok && !appended.messageId) {
+      // Idempotency dedup: key already present in transcript, nothing to write.
+      respond(true, { deduplicated: true });
+      return;
+    }
     if (!appended.ok || !appended.messageId || !appended.message) {
       respond(
         false,

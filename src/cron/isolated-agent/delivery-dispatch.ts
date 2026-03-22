@@ -1,8 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { countActiveDescendantRuns } from "../../agents/subagent-registry.js";
 import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import type { ReplyPayload } from "../../auto-reply/types.js";
 import { createOutboundSendDeps, type CliDeps } from "../../cli/outbound-send-deps.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import {
+  loadSessionStore,
+  resolveAgentMainSessionKey,
+  resolveStorePath,
+  updateSessionStore,
+} from "../../config/sessions.js";
 import { callGateway } from "../../gateway/call.js";
 import { sleepWithAbort } from "../../infra/backoff.js";
 import {
@@ -12,10 +19,12 @@ import {
 import { resolveAgentOutboundIdentity } from "../../infra/outbound/identity.js";
 import { buildOutboundSessionContext } from "../../infra/outbound/session-context.js";
 import { logWarn } from "../../logger.js";
+import { isCronSessionKey } from "../../routing/session-key.js";
 import type { CronJob, CronRunTelemetry } from "../types.js";
 import type { DeliveryTargetResolution } from "./delivery-target.js";
 import { pickSummaryFromOutput } from "./helpers.js";
 import type { RunCronAgentTurnResult } from "./run.js";
+import { resolveCronAgentSessionKey } from "./session-key.js";
 import {
   expectsSubagentFollowup,
   isLikelyInterimCronMessage,
@@ -78,6 +87,7 @@ type DispatchCronDeliveryParams = {
   deps: CliDeps;
   job: CronJob;
   agentId: string;
+  sessionKey?: string;
   agentSessionKey: string;
   runSessionId: string;
   runStartedAt: number;
@@ -226,6 +236,125 @@ function buildDirectCronDeliveryIdempotencyKey(params: {
   const accountId = params.delivery.accountId?.trim() ?? "";
   const normalizedTo = normalizeDeliveryTarget(params.delivery.channel, params.delivery.to);
   return `cron-direct-delivery:v1:${params.runSessionId}:${params.delivery.channel}:${accountId}:${normalizedTo}:${threadId}`;
+}
+
+function buildCronAwarenessIdempotencyKey(params: {
+  runSessionId: string;
+  runStartedAt: number;
+  sessionKey: string;
+}): string {
+  return `cron-awareness:v2:${params.runSessionId}:${params.runStartedAt}:${params.sessionKey}`;
+}
+
+function resolveCronAwarenessSessionKey(params: {
+  cfg: OpenClawConfig;
+  agentId: string;
+  sessionKey?: string;
+}): string | undefined {
+  const agentId = params.agentId.trim();
+  if (!agentId) {
+    return undefined;
+  }
+  const storePath = resolveStorePath(params.cfg.session?.store, { agentId });
+  const store = loadSessionStore(storePath);
+  const requestedSessionKey = params.sessionKey?.trim();
+  const canonicalRequestedSessionKey = requestedSessionKey
+    ? resolveCronAgentSessionKey({ sessionKey: requestedSessionKey, agentId })
+    : undefined;
+  const requestedIsCronScratch =
+    Boolean(requestedSessionKey && requestedSessionKey.toLowerCase().startsWith("cron:")) ||
+    Boolean(canonicalRequestedSessionKey && isCronSessionKey(canonicalRequestedSessionKey));
+  const requestedEntry = canonicalRequestedSessionKey
+    ? store[canonicalRequestedSessionKey]
+    : undefined;
+  if (
+    !requestedIsCronScratch &&
+    canonicalRequestedSessionKey &&
+    typeof requestedEntry?.sessionId === "string" &&
+    requestedEntry.sessionId.trim()
+  ) {
+    return canonicalRequestedSessionKey;
+  }
+  const mainSessionKey = resolveAgentMainSessionKey({ cfg: params.cfg, agentId });
+  if (!requestedIsCronScratch && canonicalRequestedSessionKey) {
+    return canonicalRequestedSessionKey;
+  }
+  return mainSessionKey;
+}
+
+async function ensureCronAwarenessSessionEntry(params: {
+  cfg: OpenClawConfig;
+  agentId: string;
+  sessionKey: string;
+}): Promise<void> {
+  const storePath = resolveStorePath(params.cfg.session?.store, { agentId: params.agentId });
+  const now = Date.now();
+  await updateSessionStore(storePath, (store) => {
+    const existing = store[params.sessionKey];
+    if (typeof existing?.sessionId === "string" && existing.sessionId.trim()) {
+      if ((existing.updatedAt ?? 0) < now) {
+        store[params.sessionKey] = {
+          ...existing,
+          updatedAt: now,
+        };
+      }
+      return;
+    }
+    store[params.sessionKey] = {
+      ...existing,
+      sessionId: existing?.sessionId?.trim() || randomUUID(),
+      updatedAt: Math.max(existing?.updatedAt ?? 0, now),
+    };
+  });
+}
+
+async function injectCronDeliveryAwareness(params: {
+  cfg: OpenClawConfig;
+  agentId: string;
+  sessionKey?: string;
+  message?: string;
+  runSessionId: string;
+  runStartedAt: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (params.signal?.aborted) {
+    return;
+  }
+  const message = params.message?.trim();
+  if (!message) {
+    return;
+  }
+  const awarenessSessionKey = resolveCronAwarenessSessionKey({
+    cfg: params.cfg,
+    agentId: params.agentId,
+    sessionKey: params.sessionKey,
+  });
+  if (!awarenessSessionKey) {
+    return;
+  }
+  try {
+    await ensureCronAwarenessSessionEntry({
+      cfg: params.cfg,
+      agentId: params.agentId,
+      sessionKey: awarenessSessionKey,
+    });
+    await callGateway({
+      method: "chat.inject",
+      params: {
+        sessionKey: awarenessSessionKey,
+        message,
+        label: "Cron delivery",
+        idempotencyKey: buildCronAwarenessIdempotencyKey({
+          runSessionId: params.runSessionId,
+          runStartedAt: params.runStartedAt,
+          sessionKey: awarenessSessionKey,
+        }),
+      },
+      timeoutMs: 10_000,
+    });
+  } catch {
+    // Best-effort; the outbound delivery already succeeded.
+  }
 }
 
 export function resetCompletedDirectCronDeliveriesForTests() {
@@ -419,6 +548,15 @@ export async function dispatchCronDelivery(
       delivered = deliveryResults.length > 0;
       if (delivered) {
         rememberCompletedDirectCronDelivery(deliveryIdempotencyKey, deliveryResults);
+        await injectCronDeliveryAwareness({
+          cfg: params.cfg,
+          agentId: params.agentId,
+          sessionKey: params.sessionKey,
+          message: outputText?.trim() ? outputText : synthesizedText,
+          runSessionId: params.runSessionId,
+          runStartedAt: params.runStartedAt,
+          signal: params.abortSignal,
+        });
       }
       return null;
     } catch (err) {
